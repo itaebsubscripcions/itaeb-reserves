@@ -7,6 +7,14 @@ import { DEMO, db, entrarAmbGoogle, sortir, onSessio } from "./supabase.js";
    ============================================================ */
 
 const BRAND = { groc: "#F8B800", blau: "#0098E0", vermell: "#E00010", negre: "#101012" };
+// Versions fosques dels colors de la marca per a TEXT sobre blanc: el groc i
+// el blau originals no arriben al contrast mínim de lectura (WCAG AA).
+const TEXT = { groc: "#7d5800", blau: "#00679b", lila: "#5b3fa6", gris: "#5f6368" };
+const LILA = "#7a5cc4";
+// Color de cada reserva al calendari: vora (color de marca) i text (llegible)
+const colorDe = (r) => r.estat === "confirmada" ? { color: BRAND.blau, tcolor: TEXT.blau }
+  : r.estat === "prestec" ? { color: LILA, tcolor: TEXT.lila }
+  : { color: BRAND.groc, tcolor: TEXT.groc };
 // Correu institucional automàtic: inicial del nom + cognom @itaeb.cat (ex. Rubén Ventura -> rventura@itaeb.cat)
 // Les llibreries d'Excel/CSV només es carreguen quan realment s'importa o s'exporta.
 const carregaPapa = () => import("papaparse").then((m) => m.default || m);
@@ -945,7 +953,7 @@ const blocs = (dia, ini, fi) => {
 };
 const PROTOCOLS = {
   "Moviment (planta baixa)": { max: 15, nota: NOTA_PROTO, slots: [
-    ...blocs("Dilluns", "15:00", "21:00"), ...blocs("Dimarts", "15:00", "21:00"), ...blocs("Dijous", "11:30", "14:00") ] },
+    ...blocs("Dilluns", "15:00", "21:00"), ...blocs("Dimarts", "15:00", "21:00"), ...blocs("Dimecres", "15:00", "18:00"), ...blocs("Dijous", "11:30", "14:00") ] },
   "Polivalent 02": { max: 10, nota: NOTA_PROTO, slots: [
     ...blocs("Dilluns", "15:00", "21:00"), ...blocs("Dimarts", "15:00", "21:00"), ...blocs("Divendres", "08:00", "12:00") ] },
   "Locutori_02": { max: 6, nota: NOTA_PROTO, slots: [
@@ -1007,12 +1015,13 @@ function nextDateForDay(diaIdx, minDies = 0) {
 const solapa = (aI, aF, bI, bF) => aI < bF && aF > bI;
 const esActiva = (r) => ["pendent", "confirmada", "prestec"].includes(r.estat);
 const finDe = (r) => r.dataFi || r.data;
-// Dues reserves xoquen si els dies se solapen i, quan totes dues són d'un sol dia,
-// també ho fan les hores. Una reserva de diversos dies ocupa el material tot el període.
+// Dues reserves xoquen si els seus intervals de temps reals es trepitgen: del
+// dia i hora de recollida al dia i hora de retorn. Abans, si una de les dues
+// era de diversos dies, xocava tot el període sencer encara que les hores no
+// es toquessin: la maleta tornada dilluns a les 09:00 sortia ocupada a les 11.
+const instant = (d, h) => `${d}T${h}`;
 function xoca(r, ini, fi, hIni, hFi) {
-  if (finDe(r) < ini || r.data > fi) return false;
-  const multi = finDe(r) > r.data || fi > ini;
-  return multi || solapa(r.ini, r.fi, hIni, hFi);
+  return instant(r.data, r.ini) < instant(fi, hFi) && instant(ini, hIni) < instant(finDe(r), r.fi);
 }
 const diaMes = (iso) => (+iso.slice(8)) + "/" + (+iso.slice(5, 7));
 const esMultidia = (r) => finDe(r) > r.data;
@@ -1051,6 +1060,40 @@ function errorDeDates({ data, dataFi, ini, fi }) {
   if (fin === data && fi <= ini) return "En una reserva d'un sol dia, l'hora de fi ha de ser posterior a la d'inici. Si la vols per a més d'un dia, canvia «Fins al dia».";
   return null;
 }
+// Una reserva nova no pot començar en una data passada
+function errorDataPassada(data) {
+  return data && data < avui() ? "No es pot reservar en una data passada." : null;
+}
+const NOM_DIA = (iso) => DIES_SETMANA[(new Date(iso + "T00:00:00").getDay() + 6) % 7];
+// Validació d'una reserva d'espai abans d'enviar-la. Torna el text de l'error o null.
+// Espais fora d'horari: la data ha de caure el dia de la franja triada, i
+// l'alumnat ha de respectar l'antelació del protocol. Dins d'horari: no pot
+// trepitjar una classe. En tots dos casos, ni festius ni franges ja demanades.
+function errorEspai({ espai, fora, slot, max, data, ini, fi, persones, esAlumne, reserves = [], horari = [], ignoraId, permetPassat = false }) {
+  if (!data) return "Cal indicar la data.";
+  if (!permetPassat) { const passada = errorDataPassada(data); if (passada) return passada; }
+  if (!ini || !fi || fi <= ini) return "L'hora de fi ha de ser posterior a la d'inici.";
+  const f = festiu(data);
+  if (f) return `El ${dfmt(data)} no es pot reservar: ${f.label.replace(/\.$/, "").toLowerCase()}.`;
+  const dia = NOM_DIA(data);
+  if (fora) {
+    if (slot && dia !== slot.dia) return `Aquesta franja és de ${slot.dia.toLowerCase()}: el ${dfmt(data)} és ${dia.toLowerCase()}. Tria un ${slot.dia.toLowerCase()}.`;
+    if (esAlumne) {
+      const minim = addDaysIso(avui(), ANTELACIO_DIES);
+      if (data < minim) return `Cal demanar-ho amb ${ANTELACIO_DIES} dies d'antelació: com a aviat, el ${dfmt(minim)}.`;
+    }
+    const p = +persones;
+    if (!Number.isInteger(p) || p < 1) return "Indica quantes persones hi haurà (com a mínim 1).";
+    if (max && p > max) return `Com a màxim hi poden anar ${max} persones.`;
+  } else {
+    const classe = horari.find((h) => h.espai === espai && h.dia === dia && solapa(h.ini, h.fi, ini, fi));
+    if (classe) return `A aquesta hora hi ha classe a ${espai} (${classe.label}, ${classe.ini}–${classe.fi}).`;
+  }
+  const ja = reserves.find((r) => r.tipus === "espai" && r.ref === espai && r.id !== ignoraId && esActiva(r) && xoca(r, data, data, ini, fi));
+  if (ja) return `Aquesta franja ja està demanada (${ja.sol}, ${ja.ini}–${ja.fi}).`;
+  return null;
+}
+
 // Unitats ocupades de cada material dins d'un període
 function ocupacioPeriode(reserves, ini, fi, hIni, hFi) {
   const idx = new Map();
@@ -1072,6 +1115,8 @@ const FESTIUS = {
 };
 const MESOS = ["gen", "feb", "març", "abr", "maig", "juny", "jul", "ag", "set", "oct", "nov", "des"];
 const dfmt = (iso) => `${+iso.slice(8)} ${MESOS[+iso.slice(5, 7) - 1]}`;
+// «5 des · 09:00–10:50» o, si és de diversos dies, «5 des 18:20 → 8 des 09:00»
+const rangDates = (r) => (finDe(r) > r.data ? `${dfmt(r.data)} ${r.ini} → ${dfmt(finDe(r))} ${r.fi}` : `${dfmt(r.data)} · ${r.ini}–${r.fi}`);
 function mondayOf(iso) { const d = new Date(iso + "T00:00:00"); const off = (d.getDay() + 6) % 7; d.setDate(d.getDate() - off); return isoOf(d); }
 function addDaysIso(iso, n) { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return isoOf(d); }
 const clampSetmana = (iso) => { const m = mondayOf(iso), lo = mondayOf(CURS.ini), hi = mondayOf(CURS.fi); return m < lo ? lo : m > hi ? hi : m; };
@@ -1125,6 +1170,7 @@ export default function App() {
   const [assigProfs, setAssigProfs] = useState({});
   const [carregant, setCarregant] = useState(false);
   const [errorBD, setErrorBD] = useState("");
+  const [intentCarrega, setIntentCarrega] = useState(0);
   const [rol, setRol] = useState("Professor");
   const [usuari, setUsuari] = useState("Mireia Devesa");
   const [vista, setVista] = useState("inici");
@@ -1138,7 +1184,13 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [scan, setScan] = useState("");
   const [editRes, setEditRes] = useState(null);
-  const notifica = (msg) => { setToast(msg); setTimeout(() => setToast(null), 3200); };
+  const [staff, setStaff] = useState([]);
+  // Un sol temporitzador: abans, el d'un avís anterior esborrava el següent abans d'hora
+  const toastT = useRef(0);
+  const notifica = useCallback((msg) => {
+    setToast(msg); clearTimeout(toastT.current);
+    toastT.current = setTimeout(() => setToast(null), Math.max(3200, String(msg).length * 55));
+  }, []);
 
   // Sessió real amb Supabase (fora del mode demo)
   useEffect(() => {
@@ -1167,16 +1219,18 @@ export default function App() {
         if (!viu) return;
         setMaterial(d.material); setEspais(d.espais); setProtocols(d.protocols);
         setAssignatures(d.assignatures); setProfes(d.profes); setAlumnes(d.alumnes);
-        setReserves(d.reserves); setHorari(d.horari || []); setAssigProfs(d.assigProfs || {}); setErrorBD("");
+        setReserves(d.reserves); setHorari(d.horari || []); setAssigProfs(d.assigProfs || {}); setStaff(d.staff || []); setErrorBD("");
       })
       .catch((e) => viu && setErrorBD(e.message || "No s'han pogut carregar les dades."))
       .finally(() => viu && setCarregant(false));
     return () => { viu = false; };
-  }, [sessio]);
+  }, [sessio, intentCarrega]);
 
+  // Torna a llegir de la base de dades el que pot haver canviat. Si falla, es diu.
   const refresca = async () => {
     if (DEMO) return;
-    try { const d = await db.carregaTot(); setMaterial(d.material); setReserves(d.reserves); } catch (e) {}
+    try { const d = await db.carregaTot(); setMaterial(d.material); setReserves(d.reserves); setErrorBD(""); }
+    catch (e) { setErrorBD(e.message || "No s'han pogut recarregar les dades."); }
   };
 
   // Correu del professor/a responsable de l'espai d'una reserva fora d'horari
@@ -1203,14 +1257,22 @@ export default function App() {
     return "pendent";
   };
   const pendents = reserves.filter((r) => r.estat === "pendent");
-  const enPrestec = reserves.filter((r) => r.estat === "prestec");
+  // Només el material es presta i es retorna; un espai aprovat queda confirmat
+  const enPrestec = reserves.filter((r) => r.estat === "prestec" && r.tipus === "material");
   const pendentsMeus = pendents.filter(potAprovar);
   const prestecMeus = enPrestec.filter(potAprovar);
+  // En aprovar, el material passa a «en préstec» (es recull i s'ha de retornar);
+  // un espai passa a «confirmada». Abans els espais també anaven a préstec i
+  // sortien a la llista de devolucions esperant que algú els «retornés».
+  const estatAprovat = (r) => (r && r.tipus === "material" ? "prestec" : "confirmada");
   const resolReserva = async (id, estat) => {
-    const e = estat === "confirmada" ? "prestec" : estat;
+    const r0 = reserves.find((x) => x.id === id);
+    const e = estat === "confirmada" ? estatAprovat(r0) : estat;
     setReserves((rs) => rs.map((r) => (r.id === id ? { ...r, estat: e } : r)));
-    notifica(e === "prestec" ? "Aprovada. Queda en préstec fins que es registri la devolució." : "Sol·licitud rebutjada. S'ha notificat el sol·licitant.");
-    if (!DEMO) { try { await db.canviaEstat([id], e); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
+    notifica(e === "prestec" ? "Aprovada. Queda en préstec fins que es registri la devolució."
+      : e === "confirmada" ? "Aprovada. La reserva queda confirmada."
+      : "Sol·licitud rebutjada.");
+    if (!DEMO) { try { await db.canviaEstat([id], e); } catch (err) { notifica("No s'ha desat: " + err.message); refresca(); } }
   };
   const registrarRetorn = async (ids, resultat, motiuInc = "") => {
     setReserves((rs) => rs.map((r) => (ids.includes(r.id) ? { ...r, estat: resultat, retornat: avui(), motiuIncidencia: motiuInc } : r)));
@@ -1219,7 +1281,7 @@ export default function App() {
         // El trigger de la base de dades ja posa el material en Reparació o Perdut
         await db.canviaEstat(ids, resultat, { retornat: avui(), motiu_incidencia: motiuInc || null });
         refresca();
-      } catch (err) { notifica("Error desant: " + err.message); refresca(); }
+      } catch (err) { notifica("No s'ha desat: " + err.message); refresca(); return; }
     }
     if (resultat === "retornada") notifica(`Devolució correcta registrada (${ids.length}).`);
     else {
@@ -1232,40 +1294,54 @@ export default function App() {
     }
   };
   const resolMolts = async (ids, estat) => {
-    const e = estat === "confirmada" ? "prestec" : estat;
+    const e = estat === "confirmada" ? estatAprovat(reserves.find((x) => x.id === ids[0])) : estat;
     setReserves((rs) => rs.map((r) => (ids.includes(r.id) ? { ...r, estat: e } : r)));
-    notifica(e === "prestec" ? `Llista aprovada (${ids.length} ítems). En préstec fins a la devolució.` : `Llista rebutjada (${ids.length} ítems).`);
-    if (!DEMO) { try { await db.canviaEstat(ids, e); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
+    notifica(e === "prestec" ? `Llista aprovada (${ids.length} ítems). En préstec fins a la devolució.` : e === "confirmada" ? `Llista aprovada (${ids.length} ítems).` : `Llista rebutjada (${ids.length} ítems).`);
+    if (!DEMO) { try { await db.canviaEstat(ids, e); } catch (err) { notifica("No s'ha desat: " + err.message); refresca(); } }
   };
   const updateReserva = async (id, patch) => {
     const errDates = errorDeDates(patch);
     if (errDates) { notifica(errDates); return false; }
+    const r0 = reserves.find((x) => x.id === id);
+    if (r0 && r0.tipus === "espai") {
+      const err = errorEspai({ espai: patch.ref || r0.ref, fora: false, data: patch.data, ini: patch.ini, fi: patch.fi, reserves, horari: [], ignoraId: id, permetPassat: true });
+      if (err) { notifica(err); return false; }
+    }
+    if (r0 && r0.tipus === "material") {
+      const m = material.find((x) => x.codi === r0.ref);
+      const ocup = ocupacioPeriode(reserves.filter((x) => x.id !== id), patch.data, patch.dataFi || patch.data, patch.ini, patch.fi).get(r0.ref) || 0;
+      if (m && esActiva(r0) && (patch.quantitat || 1) + ocup > m.unitats) { notifica(`De ${m.nom} només en queden ${Math.max(0, m.unitats - ocup)} lliures en aquestes dates.`); return false; }
+    }
+    const abans = reserves;
     setReserves((rs) => rs.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-    notifica("Reserva actualitzada.");
-    if (!DEMO) { try { await db.actualitzaReserva(id, patch); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
-    return true;
+    if (DEMO) { notifica("Reserva actualitzada."); return true; }
+    try { await db.actualitzaReserva(id, patch); notifica("Reserva actualitzada."); return true; }
+    catch (err) { setReserves(abans); notifica("No s'ha desat: " + err.message); refresca(); return false; }
   };
   const anularReserva = async (id) => {
+    const abans = reserves;
     setReserves((rs) => rs.map((r) => (r.id === id ? { ...r, estat: "anul·lada" } : r)));
-    notifica("Reserva anul·lada. S'ha notificat el sol·licitant."); setEditRes(null);
-    if (!DEMO) { try { await db.canviaEstat([id], "anul·lada"); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
+    setEditRes(null);
+    if (DEMO) return notifica("Reserva anul·lada.");
+    try { await db.canviaEstat([id], "anul·lada"); notifica("Reserva anul·lada."); }
+    catch (err) { setReserves(abans); notifica("No s'ha anul·lat: " + err.message); refresca(); }
   };
   const crearReserva = async (nova) => {
-    const errDates = errorDeDates(nova);
-    if (errDates) return notifica(errDates);
+    const errDates = errorDeDates(nova) || errorDataPassada(nova.data);
+    if (errDates) { notifica(errDates); return false; }
     if (nova.periodica) return crearReservaPeriodica(nova);
     const estat = estatInicial(nova);
     const r = { ...nova, id: nextId(), sol: usuari, solEmail: email, rol, estat };
     setReserves((rs) => [r, ...rs]);
-    notifica(estat === "confirmada" ? "Reserva confirmada."
+    const missatge = estat === "confirmada" ? "Reserva confirmada."
       : nova.tipus === "espai" && nova.foraHorari && responsableDe(nova.ref)
         ? `Sol·licitud enviada a ${nomDe(responsableDe(nova.ref))}, responsable de l'espai.`
-        : "Sol·licitud enviada. Pendent d'aprovació.");
-    setVista(nova.tipus === "espai" ? "espais" : "material");
-    if (!DEMO) {
-      try { const [creada] = await db.creaReserves([r]); setReserves((rs) => rs.map((x) => (x.id === r.id ? creada : x))); }
-      catch (err) { notifica("Error desant: " + err.message); refresca(); }
-    }
+        : "Sol·licitud enviada. Pendent d'aprovació.";
+    // Es queda a la mateixa pestanya. Abans saltava a «Reserva d'espais», que
+    // l'alumnat no té: es quedava amb la pantalla en blanc.
+    if (DEMO) { notifica(missatge); return true; }
+    try { const [creada] = await db.creaReserves([r]); setReserves((rs) => rs.map((x) => (x.id === r.id ? creada : x))); notifica(missatge); return true; }
+    catch (err) { setReserves((rs) => rs.filter((x) => x.id !== r.id)); notifica("No s'ha enviat: " + err.message); return false; }
   };
   const crearReservaPeriodica = async (nova) => {
     const estat = estatInicial(nova);
@@ -1278,19 +1354,23 @@ export default function App() {
     const { periodica, ...base } = nova;
     const noves = lliures.map((d) => ({ ...base, data: d, refNom: nova.ref + " (setmanal)", lot, id: nextId(), sol: usuari, solEmail: email, rol, estat }));
     setReserves((rs) => [...noves, ...rs]);
-    setVista("espais");
-    notifica(`${noves.length} reserves setmanals ${estat === "confirmada" ? "confirmades" : "enviades a validar"}${saltades ? ` (${saltades} setmanes ja ocupades, saltades)` : ""}.`);
-    if (!DEMO) { try { await db.creaReserves(noves); refresca(); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
+    const missatge = `${noves.length} reserves setmanals ${estat === "confirmada" ? "confirmades" : "enviades a validar"}${saltades ? ` (${saltades} setmanes ja ocupades, saltades)` : ""}.`;
+    if (DEMO) { notifica(missatge); return true; }
+    try { await db.creaReserves(noves); notifica(missatge); refresca(); return true; }
+    catch (err) { setReserves((rs) => rs.filter((x) => x.lot !== lot)); notifica("No s'ha desat cap reserva setmanal: " + err.message); return false; }
   };
   const crearReserves = async (llista, comuns, origen) => {
-    const errDates = errorDeDates(comuns);
-    if (errDates) return notifica(errDates);
+    const errDates = errorDeDates(comuns) || errorDataPassada(comuns.data);
+    if (errDates) { notifica(errDates); return false; }
+    // Mateixa regla que les reserves soltes: el professorat confirma directament
     const estat = rol === "Alumne" ? "pendent" : "confirmada";
     const lot = DEMO ? "L" + nextId() : (crypto.randomUUID ? crypto.randomUUID() : "L" + nextId());
     const noves = llista.map((it) => ({ tipus: "material", ref: it.codi, refNom: it.nom, quantitat: it.q || 1, ...comuns, foraHorari: !!it.maleta, origen, lot, id: nextId(), sol: usuari, solEmail: email, rol, estat }));
     setReserves((rs) => [...noves, ...rs]);
-    notifica(rol === "Alumne" ? `Enviat a validar (${noves.length} ítems).` : `Reserva confirmada (${noves.length} ítems).`);
-    if (!DEMO) { try { await db.creaReserves(noves); refresca(); } catch (err) { notifica("Error desant: " + err.message); refresca(); } }
+    const missatge = rol === "Alumne" ? `Enviat a validar (${noves.length} ítems).` : `Reserva confirmada (${noves.length} ítems).`;
+    if (DEMO) { notifica(missatge); return true; }
+    try { await db.creaReserves(noves); notifica(missatge); refresca(); return true; }
+    catch (err) { setReserves((rs) => rs.filter((x) => x.lot !== lot)); notifica("No s'ha enviat: " + err.message); return false; }
   };
 
   const gestor = rol === "Administrador" || rol === "Consergeria";
@@ -1307,7 +1387,7 @@ export default function App() {
         <div className="whoami">
           <span className="who-name">{usuari}</span>
           {DEMO ? (
-            <select value={usuari} onChange={(ev) => {
+            <select aria-label="Prova l'aplicació com a" value={usuari} onChange={(ev) => {
               const p = DEMO_PERSONES.find((x) => x.nom === ev.target.value) || DEMO_PERSONES[0];
               setRol(p.rol); setUsuari(p.nom); setEmail(p.email); setVeuTot(!!p.veuTot);
               if (((p.rol === "Alumne" || p.rol === "Professor") && (vista === "admin" || vista === "persones")) || (p.rol === "Alumne" && (vista === "espais" || vista === "reparacions"))) setVista("inici");
@@ -1331,20 +1411,26 @@ export default function App() {
           <button key={k} className={vista === k ? "tab on" : "tab"} onClick={() => setVista(k)}>{l}</button>
         ))}
       </nav>
+      {errorBD && (
+        <div className="banner-err" role="alert">
+          <span><b>No s'han pogut llegir les dades.</b> {errorBD} El que veus pot no estar al dia.</span>
+          <button className="btn ghost sm" onClick={() => setIntentCarrega((n) => n + 1)}>Torna-ho a provar</button>
+        </div>
+      )}
       <main className="main">
         {vista === "inici" && <Inici {...{ reserves, rol, usuari, pendentsMeus }} onEditarReserva={setEditRes} onVeurePendents={() => setVista("sol.licituds")} />}
         {vista === "material" && <Material {...{ material, reserves, crearReserves, rol, usuari, profes, alumnes, assignatures, assigProfs, scan, setScan, notifica }} />}
-        {vista === "espais" && rol !== "Alumne" && <Espais {...{ espais: espais.filter((e) => e.reservable !== false), reserves, crearReserva, rol, usuari, profes, assignatures, assigProfs, protocols, horari }} onEditarReserva={setEditRes} />}
-        {vista === "fora" && <ForaHorari {...{ espais: espais.filter((e) => e.reservable !== false), material, reserves, crearReserva, rol, usuari, profes, assignatures, assigProfs, protocols }} />}
+        {vista === "espais" && rol !== "Alumne" && <Espais {...{ espais: espais.filter((e) => e.reservable !== false), reserves, crearReserva, rol, usuari, email, profes, assignatures, assigProfs, protocols, horari }} onEditarReserva={setEditRes} />}
+        {vista === "fora" && <ForaHorari {...{ espais: espais.filter((e) => e.reservable !== false), material, reserves, crearReserva, rol, usuari, email, profes, assignatures, assigProfs, protocols, horari }} />}
         {vista === "escaneig" && <Escaneig {...{ material, reserves, crearReserves, rol, usuari, profes, alumnes, assignatures, assigProfs, notifica }} />}
-        {vista === "sol.licituds" && <Solicituds {...{ pendents, enPrestec, potAprovar, resolReserva, resolMolts, registrarRetorn, rol }} validadorDe={(r) => (responsableDe(r.ref) ? nomDe(responsableDe(r.ref)) : "")} />}
+        {vista === "sol.licituds" && <Solicituds {...{ pendents, enPrestec, potAprovar, resolReserva, resolMolts, registrarRetorn, rol, material, reserves }} validadorDe={(r) => (responsableDe(r.ref) ? nomDe(responsableDe(r.ref)) : "")} />}
         {vista === "reparacions" && rol !== "Alumne" && <Reparacions {...{ incidencies, setMaterial, notifica }} />}
         {vista === "historial" && <Historial reserves={reserves} onEdit={setEditRes} />}
         {vista === "admin" && gestor && <Admin {...{ material, setMaterial, notifica }} />}
-        {vista === "persones" && gestor && <Persones {...{ profes, setProfes, alumnes, setAlumnes, assignatures, setAssignatures, espais, setEspais, notifica, rol }} />}
+        {vista === "persones" && gestor && <Persones {...{ profes, setProfes, alumnes, setAlumnes, assignatures, setAssignatures, espais, setEspais, notifica, rol, staff }} />}
       </main>
-      {editRes && <EditReserva r={editRes} espais={espais.filter((e) => e.reservable !== false)} nomesLectura={!potEditarReserva(editRes)} onClose={() => setEditRes(null)} onSave={async (patch) => { if (await updateReserva(editRes.id, patch)) setEditRes(null); }} onAnular={() => anularReserva(editRes.id)} />}
-      {toast && <div className="toast">{toast}</div>}
+      {editRes && <EditReserva r={editRes} esAlumne={rol === "Alumne"} espais={espais.filter((e) => e.reservable !== false)} nomesLectura={!potEditarReserva(editRes)} onClose={() => setEditRes(null)} onSave={async (patch) => { if (await updateReserva(editRes.id, patch)) setEditRes(null); }} onAnular={() => anularReserva(editRes.id)} />}
+      {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
     </div>
   );
 }
@@ -1450,10 +1536,10 @@ function WeekGrid({ entriesFor, hintFor, onCell, clickable, dates, holidayOf, co
                   return (
                     <td key={d} className={(hint ? "reservable " : "") + (clic ? "clik" : "") + cap(di)} onClick={clic ? () => onCell(di, f) : undefined}>
                       {es.map((e, i) => (e.r && onEntrada
-                        ? <button key={i} className="chip clicable" style={{ borderColor: e.color, color: e.color }}
-                            title="Clica per editar o anul·lar la reserva"
+                        ? <button key={i} className="chip clicable" style={{ borderColor: e.color, color: e.tcolor || e.color }}
+                            title="Clica per veure, editar o anul·lar la reserva"
                             onClick={(ev) => { ev.stopPropagation(); onEntrada(e.r); }}>{e.label}</button>
-                        : <span key={i} className="chip" style={{ borderColor: e.color, color: e.color }}>{e.label}</span>))}
+                        : <span key={i} className="chip" style={{ borderColor: e.color, color: e.tcolor || e.color }}>{e.label}</span>))}
                       {clic && es.length === 0 && <span className="lliure">{hint ? "Reservable +" : "+"}</span>}
                     </td>
                   );
@@ -1485,9 +1571,9 @@ function Inici({ reserves, rol, usuari, onEditarReserva, pendentsMeus = [], onVe
   }, [reserves, wk.dates]);
   const rang = (r) => (esMultidia(r) ? ` · ${diaMes(r.data)}→${diaMes(finDe(r))}` : "");
   const matFor = (di, f) => perDia.mat[di].filter((r) => marcaEn(r, wk.dates[di], f))
-    .map((r) => ({ label: `${r.refNom}${r.quantitat ? " ×" + r.quantitat : ""}${rang(r)}`, color: r.estat === "confirmada" ? BRAND.blau : BRAND.groc, r }));
+    .map((r) => ({ label: `${r.refNom}${r.quantitat ? " ×" + r.quantitat : ""}${rang(r)}`, ...colorDe(r), r }));
   const espFor = (di, f) => perDia.esp[di].filter((r) => marcaEn(r, wk.dates[di], f))
-    .map((r) => ({ label: `${r.ref} · ${r.sol}${rang(r)}`, color: r.estat === "confirmada" ? BRAND.blau : BRAND.groc, r }));
+    .map((r) => ({ label: `${r.ref} · ${r.sol}${rang(r)}`, ...colorDe(r), r }));
   return (
     <div>
       <div className="hero">
@@ -1504,7 +1590,7 @@ function Inici({ reserves, rol, usuari, onEditarReserva, pendentsMeus = [], onVe
           <span className="avis-anar">Revisa-les →</span>
         </button>
       )}
-      <div className="legend"><span><i style={{ background: BRAND.blau }} /> Confirmada</span><span><i style={{ background: BRAND.groc }} /> Pendent</span><span><i style={{ background: "#fbeaea" }} /> Festiu</span><span><i style={{ background: "#eef2fb" }} /> Vacances</span></div>
+      <div className="legend"><span><i style={{ background: BRAND.blau }} /> Confirmada</span><span><i style={{ background: LILA }} /> En préstec</span><span><i style={{ background: BRAND.groc }} /> Pendent</span><span><i style={{ background: "#fbeaea" }} /> Festiu</span><span><i style={{ background: "#eef2fb" }} /> Vacances</span></div>
       <WeekNav wk={wk} />
       <div className="dualcal">
         <div className="calcol">
@@ -1526,10 +1612,10 @@ const MRow = memo(function MRow({ m, lliures, onAdd }) {
   const rep = m.estat === "Reparació" || m.estat === "Perdut";
   const bloq = rep || lliures === 0;
   return (
-    <button className={"mrow" + (bloq ? " rep" : "")} onClick={() => !bloq && onAdd(m)}>
+    <button className={"mrow" + (bloq ? " rep" : "")} aria-disabled={bloq} onClick={() => !bloq && onAdd(m)}>
       <span className="mcodi">{m.codi}</span>
       <span className="mnom">{m.nom}<span className="mmeta"> · {m.marca} · {m.ubic}{m.maleta ? " · préstec fora d'horari" : ""}</span></span>
-      <span className="mstock"><b style={{ color: lliures ? BRAND.blau : BRAND.vermell }}>{lliures}</b>/{m.unitats}</span>
+      <span className="mstock"><b style={{ color: lliures ? TEXT.blau : "#b0000d" }}>{lliures}</b>/{m.unitats}</span>
       <Estat estat={rep ? m.estat : lliures > 0 ? "Disponible" : "Prestat"} />
     </button>
   );
@@ -1580,7 +1666,7 @@ const LlistaMaterial = memo(function LlistaMaterial({ material, ocupacio, onAdd,
                 <span className={"accfletxa" + (obert ? " on" : "")}>›</span>
                 <span className="accnom">{c}</span>
                 <span className="acccount">{items.length} refs</span>
-                <span className="acclliures"><b style={{ color: lliures ? BRAND.blau : BRAND.vermell }}>{lliures}</b> lliures</span>
+                <span className="acclliures"><b style={{ color: lliures ? TEXT.blau : "#b0000d" }}>{lliures}</b> lliures</span>
               </button>
               {obert && (
                 <div className="mlist accbody">
@@ -1638,11 +1724,13 @@ function Material({ material, reserves, crearReserves, rol, usuari, profes, alum
   const setQ = (codi, q) => setCart((C) => C.map((x) => (x.codi === codi ? { ...x, q: Math.max(1, Math.min(x.max, q)) } : x)));
   const treu = (codi) => setCart((C) => C.filter((x) => x.codi !== codi));
   const total = cart.reduce((a, x) => a + x.q, 0);
-  const enviar = () => {
+  const enviar = async () => {
     if (!cart.length) return notifica("La cistella és buida.");
+    if (esAlumne && !assig) return notifica("Tria l'assignatura, o «Treball personal» si no és de cap.");
     if (esAlumne && !profs.length) return notifica("Indica com a mínim un professor/a.");
-    crearReserves(cart, { data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, responsable: respAlumne || undefined, motiu });
-    setCart([]); setMotiu(""); setRespAlumne(null);
+    const ok = await crearReserves(cart, { data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, responsable: respAlumne || undefined, motiu });
+    // Si la base de dades ho rebutja, la cistella es conserva per poder-la corregir
+    if (ok) { setCart([]); setMotiu(""); setRespAlumne(null); }
   };
   const ferScan = () => {
     let q = scan.trim(); if (q.toUpperCase().startsWith(QR_PREFIX)) q = q.slice(QR_PREFIX.length); q = q.toLowerCase();
@@ -1672,7 +1760,7 @@ function Material({ material, reserves, crearReserves, rol, usuari, profes, alum
         </div>
         <div className="filtres">
           <input className="cercabox" placeholder="Cerca per nom, codi o marca…" value={cerca} onChange={(e) => setCerca(e.target.value)} />
-          <select value={catSel} onChange={(e) => setCatSel(e.target.value)}>
+          <select aria-label="Categoria" value={catSel} onChange={(e) => setCatSel(e.target.value)}>
             <option value="*">Totes les categories</option>
             {cats.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
@@ -1699,7 +1787,9 @@ function Material({ material, reserves, crearReserves, rol, usuari, profes, alum
             {!esAlumne && <AlumnePicker alumnes={alumnes} sel={respAlumne} setSel={setRespAlumne} label="Alumne/a responsable de la reserva" />}
             <p className="nota" style={{ margin: "0 0 10px" }}>{data === dataFi ? `Dia ${dfmt(data)}` : `Del ${dfmt(data)} al ${dfmt(dataFi)}`} · {ini}–{fi}</p>
             <Camp l="Motiu"><textarea rows="2" value={motiu} onChange={(e) => setMotiu(e.target.value)} /></Camp>
-            {esAlumne ? <p className="modal-note" style={{ margin: "0 0 10px" }}>Quedarà <b>pendent</b> d'aprovació de {profs.length ? profs.join(", ") : "el professorat indicat"}.</p> : null}
+            {esAlumne ? <p className="modal-note" style={{ margin: "0 0 10px" }}>Quedarà <b>pendent</b> de validació. {assig === TREBALL_PERSONAL
+              ? "Com que és un treball personal, n'avisem per correu el teu tutor o tutora."
+              : "N'avisem per correu el professorat de l'assignatura."}</p> : null}
             <button className="btn prim" style={{ width: "100%" }} onClick={enviar}>{esAlumne ? "Envia sol·licitud" : "Confirma reserva"}</button>
           </div>
         )}
@@ -1708,22 +1798,41 @@ function Material({ material, reserves, crearReserves, rol, usuari, profes, alum
   );
 }
 
-function FormMaterial({ m, rol, usuari, onClose, onSubmit, profes = PROFES, assignatures = ASSIGNATURES, assigProfs = {} }) {
+function FormMaterial({ m, rol, usuari, onClose, onSubmit, reserves = [], profes = PROFES, assignatures = ASSIGNATURES, assigProfs = {} }) {
   const [q, setQ] = useState(1);
   const [data, setData] = useState(avui());
   const [dataFi, setDataFi] = useState(avui());
-  const [torn, setTorn] = useState("mati");
   const [ini, setIni] = useState("09:00");
   const [fi, setFi] = useState("10:50");
   const [motiu, setMotiu] = useState("");
   const [assig, setAssig] = useState("");
   const [profs, setProfs] = useState([]);
   const [profsRec, setProfsRec] = useState([]);
+  const [error, setError] = useState("");
+  const [enviant, setEnviant] = useState(false);
   const esAlumne = rol === "Alumne";
+  // Disponibilitat de les dates triades (abans es mirava només la d'avui)
+  const lliures = useMemo(() => {
+    if (!data || !ini || !fi || errorDeDates({ data, dataFi, ini, fi })) return null;
+    const ocup = ocupacioPeriode(reserves, data, dataFi || data, ini, fi).get(m.codi) || 0;
+    return Math.max(0, m.unitats - ocup);
+  }, [reserves, data, dataFi, ini, fi, m]);
+  const envia = async () => {
+    const n = Number(q);
+    const err = errorDeDates({ data, dataFi, ini, fi }) || errorDataPassada(data)
+      || (!Number.isInteger(n) || n < 1 ? "Indica quantes unitats vols (com a mínim 1)." : null)
+      || (lliures !== null && n > lliures ? (lliures === 0 ? `${m.nom} ja està reservat en aquestes dates.` : `En aquestes dates només en queden ${lliures} lliures.`) : null)
+      || (esAlumne && !assig ? "Tria l'assignatura, o «Treball personal» si no és de cap." : null);
+    if (err) { setError(err); return; }
+    setError(""); setEnviant(true);
+    const ok = await onSubmit({ tipus: "material", ref: m.codi, refNom: m.nom, quantitat: n, data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, motiu, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, foraHorari: !!m.maleta });
+    setEnviant(false);
+    if (ok) onClose();
+  };
   return (
     <Modal onClose={onClose} titol={`Reservar · ${m.nom}`}>
       <p className="modal-sub">{m.codi} · {m.marca} · {m.ubic}</p>
-      <Camp l="Unitats"><input type="number" min="1" max={m.unitats} value={q} onChange={(e) => setQ(+e.target.value)} /></Camp>
+      <Camp l="Unitats"><input type="number" min="1" max={m.unitats} step="1" value={q} onChange={(e) => setQ(e.target.value)} /></Camp>
       <Camp l={m.maleta ? "Assignatura o treball personal" : "Assignatura"}><AssigSelect assignatures={assignatures} value={assig} onChange={(v) => { setAssig(v); const p = (assigProfs[v] || []).slice(0, 3); setProfs(p); setProfsRec(p); }} /></Camp>
       {m.maleta && assig !== TREBALL_PERSONAL && (
         <p className="nota" style={{ margin: "-6px 0 12px" }}>
@@ -1733,8 +1842,9 @@ function FormMaterial({ m, rol, usuari, onClose, onSubmit, profes = PROFES, assi
       )}
       <ProfPicker profes={profes} sel={profs} setSel={setProfs} label="Professor/a Entrega" />
       <ProfPicker profes={profes} sel={profsRec} setSel={setProfsRec} label="Professor/a Recollida" />
-      <div className="camp2"><Camp l="Del dia"><input type="date" value={data} onChange={(e) => { const v = e.target.value; setData(v); if (v > dataFi) setDataFi(v); }} /></Camp><Camp l="Fins al dia"><input type="date" value={dataFi} min={data} onChange={(e) => setDataFi(e.target.value)} /></Camp></div>
+      <div className="camp2"><Camp l="Del dia"><input type="date" value={data} min={avui()} onChange={(e) => { const v = e.target.value; setData(v); if (v > dataFi) setDataFi(v); }} /></Camp><Camp l="Fins al dia"><input type="date" value={dataFi} min={data} onChange={(e) => setDataFi(e.target.value)} /></Camp></div>
       <div className="camp2"><Camp l={dataFi > data ? "Hora de recollida" : "Inici"}><input type="time" value={ini} onChange={(e) => setIni(e.target.value)} /></Camp><Camp l={dataFi > data ? "Hora de retorn" : "Fi"}><input type="time" value={fi} onChange={(e) => setFi(e.target.value)} /></Camp></div>
+      {lliures !== null && <p className={"nota" + (lliures === 0 ? " err" : "")} style={{ margin: "0 0 10px" }}>{lliures === 0 ? "No en queda cap de lliure en aquestes dates." : `Lliures en aquestes dates: ${lliures} de ${m.unitats}.`}</p>}
       {dataFi > data
         ? <p className="nota" style={{ margin: "0 0 10px" }}>Recollida el {dfmt(data)} a les {ini} i retorn el {dfmt(dataFi)} a les {fi} ({Math.round((new Date(dataFi) - new Date(data)) / 86400000) + 1} dies). El material queda ocupat tot el període.</p>
         : null}
@@ -1747,8 +1857,9 @@ function FormMaterial({ m, rol, usuari, onClose, onSubmit, profes = PROFES, assi
             ? "Com que és un treball personal, n'avisem per correu el teu tutor o tutora."
             : "N'avisem per correu el professorat de l'assignatura."}</p>
         : <p className="modal-note">Com a {rol.toLowerCase()}, la reserva es <b>confirma automàticament</b>.</p>}
+      {error && <p className="form-err" role="alert">{error}</p>}
       <div className="modal-act"><button className="btn ghost" onClick={onClose}>Cancel·la</button>
-        <button className="btn prim" onClick={() => onSubmit({ tipus: "material", ref: m.codi, refNom: m.nom, quantitat: q, data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, motiu, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, foraHorari: !!m.maleta })}>{esAlumne ? "Envia sol·licitud" : "Confirma reserva"}</button>
+        <button className="btn prim" disabled={enviant} onClick={envia}>{enviant ? "Enviant…" : esAlumne ? "Envia sol·licitud" : "Confirma reserva"}</button>
       </div>
     </Modal>
   );
@@ -1785,14 +1896,33 @@ function Escaneig({ material, reserves, crearReserves, rol, usuari, profes, alum
     const m = material.find((x) => (x.codiBarres && x.codiBarres.toLowerCase() === c) || x.codi.toLowerCase() === c);
     if (m) afegir(m); else notifica("Codi no associat a cap material.");
   };
+  // La càmera llegeix en un bucle que es crea una sola vegada: amb aquesta
+  // referència sempre fa servir les dates i la disponibilitat del moment
+  const trobarRef = useRef(trobar); trobarRef.current = trobar;
   const setQ = (codi, q) => setLlista((L) => L.map((x) => (x.codi === codi ? { ...x, q: Math.max(1, Math.min(x.max || 99, q)) } : x)));
   const treu = (codi) => setLlista((L) => L.filter((x) => x.codi !== codi));
   const total = llista.reduce((a, x) => a + x.q, 0);
-  const enviar = () => {
+  // Si es canvien les dates, es tornen a calcular les unitats que queden
+  useEffect(() => {
+    setLlista((L) => {
+      if (!L.length) return L;
+      let avis = false;
+      const nou = L.map((x) => {
+        const m = material.find((y) => y.codi === x.codi);
+        const max = m ? lliuresDe(m) : 0;
+        if (x.q > max) avis = true;
+        return { ...x, max, q: Math.min(x.q, Math.max(1, max)) };
+      }).filter((x) => x.max > 0);
+      if (nou.length < L.length || avis) notifica("S'han ajustat les quantitats a la disponibilitat d'aquestes dates.");
+      return nou;
+    });
+  }, [ocupacio]);
+  const enviar = async () => {
     if (!llista.length) return notifica("La llista és buida.");
+    if (esAlumne && !assig) return notifica("Tria l'assignatura, o «Treball personal» si no és de cap.");
     if (esAlumne && !profs.length) return notifica("Indica com a mínim un professor/a.");
-    crearReserves(llista, { data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, responsable: respAlumne || undefined, motiu }, "escaneig");
-    setLlista([]); setMotiu(""); setRespAlumne(null);
+    const ok = await crearReserves(llista, { data, dataFi, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, assignatura: assig, professors: profs, professor: profs[0] || "", profsRecollida: profsRec, responsable: respAlumne || undefined, motiu }, "escaneig");
+    if (ok) { setLlista([]); setMotiu(""); setRespAlumne(null); }
   };
 
   const atura = () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null; } };
@@ -1811,7 +1941,7 @@ function Escaneig({ material, reserves, crearReserves, rol, usuari, profes, alum
           detector = new window.BarcodeDetector();
           const loop = async () => {
             if (cancelled || !videoRef.current) return;
-            try { const codes = await detector.detect(videoRef.current); if (codes && codes.length) { const val = codes[0].rawValue; const now = Date.now(); if (val !== lastRef.current.code || now - lastRef.current.t > 1500) { lastRef.current = { code: val, t: now }; trobar(val); } } } catch (e) {}
+            try { const codes = await detector.detect(videoRef.current); if (codes && codes.length) { const val = codes[0].rawValue; const now = Date.now(); if (val !== lastRef.current.code || now - lastRef.current.t > 1500) { lastRef.current = { code: val, t: now }; trobarRef.current(val); } } } catch (e) {}
             rafRef.current = requestAnimationFrame(loop);
           };
           rafRef.current = requestAnimationFrame(loop);
@@ -1835,7 +1965,7 @@ function Escaneig({ material, reserves, crearReserves, rol, usuari, profes, alum
       <div className="scancols">
         <div>
           <div className="scanvideo">
-            {estat === "on" ? <video ref={videoRef} playsInline muted /> : <div className="scanph">{estat === "error" ? "📷✕" : "📷"}</div>}
+            {estat === "on" ? <video ref={videoRef} playsInline muted /> : <div className="scanph" aria-hidden="true">{estat === "error" ? "📷✕" : "📷"}</div>}
             {estat === "on" && <div className="scanframe" />}
           </div>
           <p className={"nota" + (estat === "error" ? " err" : "")} style={{ marginTop: 10 }}>{msg}</p>
@@ -1844,7 +1974,7 @@ function Escaneig({ material, reserves, crearReserves, rol, usuari, profes, alum
             <input placeholder="Introdueix el codi manualment…" value={manual} onChange={(e) => setManual(e.target.value)} onKeyDown={(e) => e.key === "Enter" && (trobar(manual), setManual(""))} />
             <button onClick={() => { trobar(manual); setManual(""); }}>Afegeix</button>
           </div>
-          {ambCodi.length > 0 && (
+          {DEMO && ambCodi.length > 0 && (
             <div style={{ marginTop: 14 }}>
               <div className="cat-t">Materials amb codi associat (prova)</div>
               <div className="mlist">
@@ -1890,7 +2020,7 @@ function Escaneig({ material, reserves, crearReserves, rol, usuari, profes, alum
 }
 
 /* ---------------- ESPAIS ---------------- */
-function Espais({ espais, reserves, crearReserva, rol, usuari, profes, assignatures, assigProfs = {}, protocols = PROTOCOLS, horari = HORARI_LECTIU, onEditarReserva }) {
+function Espais({ espais, reserves, crearReserva, rol, usuari, email, profes, assignatures, assigProfs = {}, protocols = PROTOCOLS, horari = HORARI_LECTIU, onEditarReserva }) {
   const wk = useSetmana();
   const [selNom, setSelNom] = useState(espais.length ? espais[0].nom : "");
   const [obrirForm, setObrirForm] = useState(false);
@@ -1907,7 +2037,7 @@ function Espais({ espais, reserves, crearReserva, rol, usuari, profes, assignatu
   const proto = protocols[sel.nom];
   const entriesFor = (di, f) => [
     ...dadesEspai.lect[di].filter((h) => solapa(h.ini, h.fi, f.ini, f.fi)).map((h) => ({ label: h.label, color: BRAND.negre })),
-    ...dadesEspai.res[di].filter((r) => marcaEn(r, wk.dates[di], f)).map((r) => ({ label: `${r.sol} · ${r.motiu || "reserva"}${esMultidia(r) ? ` · ${diaMes(r.data)}→${diaMes(finDe(r))}` : ""}`, color: r.estat === "confirmada" ? BRAND.blau : BRAND.groc, r })),
+    ...dadesEspai.res[di].filter((r) => marcaEn(r, wk.dates[di], f)).map((r) => ({ label: `${r.sol} · ${r.motiu || "reserva"}${esMultidia(r) ? ` · ${diaMes(r.data)}→${diaMes(finDe(r))}` : ""}`, ...colorDe(r), r })),
   ];
   const hintFor = proto ? (di, f) => proto.slots.some((s) => s.dia === DIES[di] && solapa(s.ini, s.fi, f.ini, f.fi)) : null;
   // Una franja amb classe lectiva queda bloquejada: no es pot reservar.
@@ -1947,16 +2077,21 @@ function Espais({ espais, reserves, crearReserva, rol, usuari, profes, assignatu
         {proto
           ? <p className="nota" style={{ marginTop: 10 }}>Fora d'horari només es pot reservar a les franges marcades. {proto.nota}</p>
           : <p className="nota" style={{ marginTop: 10 }}>Les franges amb classe lectiva apareixen en negre i no es poden reservar.</p>}
-        {obrirForm && <FormEspai e={sel} rol={rol} usuari={usuari} preset={preset} profes={profes} assignatures={assignatures} assigProfs={assigProfs} protocols={protocols} onClose={() => setObrirForm(false)} onSubmit={crearReserva} />}
+        {obrirForm && <FormEspai e={sel} rol={rol} usuari={usuari} email={email} preset={preset} reserves={reserves} horari={horari} profes={profes} assignatures={assignatures} assigProfs={assigProfs} protocols={protocols} onClose={() => setObrirForm(false)} onSubmit={crearReserva} />}
       </section>
     </div>
   );
 }
 
-function FormEspai({ e, rol, usuari, preset, onClose, onSubmit, profes = PROFES, assignatures = ASSIGNATURES, assigProfs = {}, protocols = PROTOCOLS }) {
+function FormEspai({ e, rol, usuari, email = "", preset, onClose, onSubmit, reserves = [], horari = [], profes = PROFES, assignatures = ASSIGNATURES, assigProfs = {}, protocols = PROTOCOLS }) {
   const proto = protocols[e.nom];
   const fora = !!proto;
   const esAlumne = rol === "Alumne";
+  // Qui la confirma directament: l'administració, el responsable d'un espai
+  // fora d'horari, i el personal del centre en els espais dins d'horari
+  const confirmaDirecte = rol === "Administrador" || (fora ? email && email === e.responsable : !esAlumne);
+  const [error, setError] = useState("");
+  const [enviant, setEnviant] = useState(false);
   const responsableNom = e.responsable ? ((profes.find((p) => p.email === e.responsable) || {}).nom || e.responsable) : "";
   const initSlot = fora ? (preset?.slotIdx ?? 0) : 0;
   const [slotIdx, setSlotIdx] = useState(initSlot);
@@ -1970,7 +2105,15 @@ function FormEspai({ e, rol, usuari, preset, onClose, onSubmit, profes = PROFES,
   const [motiu, setMotiu] = useState("");
   const [assig, setAssig] = useState("");
   const [profs, setProfs] = useState([]);
-  const triaSlot = (idx) => { setSlotIdx(idx); const s = proto.slots[idx]; setIni(s.ini); setFi(s.fi); setData(nextDateForDay(DIES.indexOf(s.dia), ANTELACIO_DIES)); };
+  const triaSlot = (idx) => { setSlotIdx(idx); const s = proto.slots[idx]; setIni(s.ini); setFi(s.fi); setData(nextDateForDay(DIES.indexOf(s.dia), ANTELACIO_DIES)); setError(""); };
+  const envia = async () => {
+    const err = errorEspai({ espai: e.nom, fora, slot, max: proto && proto.max, data, ini, fi, persones, esAlumne, reserves, horari });
+    if (err) { setError(err); return; }
+    setError(""); setEnviant(true);
+    const ok = await onSubmit({ tipus: "espai", ref: e.nom, refNom: e.nom, periodica, persones: fora ? +persones : undefined, data, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, motiu, assignatura: assig, professors: profs, professor: profs[0] || "", foraHorari: fora });
+    setEnviant(false);
+    if (ok) onClose();
+  };
   return (
     <Modal onClose={onClose} titol={`Reservar · ${e.nom}`}>
       <p className="modal-sub">{e.equipament}</p>
@@ -1983,13 +2126,13 @@ function FormEspai({ e, rol, usuari, preset, onClose, onSubmit, profes = PROFES,
               {proto.slots.map((s, i) => <option key={i} value={i}>{s.dia} · {s.ini}–{s.fi}</option>)}
             </select>
           </Camp>
-          <Camp l={`Data (${slot.dia})`}><input type="date" value={data} onChange={(ev) => setData(ev.target.value)} /></Camp>
-          <Camp l={`Persones (màx. ${proto.max})`}><input type="number" min="1" max={proto.max} value={persones} onChange={(ev) => setPersones(Math.min(proto.max, +ev.target.value))} /></Camp>
+          <Camp l={`Data (ha de ser ${slot.dia.toLowerCase()})`}><input type="date" value={data} min={esAlumne ? addDaysIso(avui(), ANTELACIO_DIES) : avui()} onChange={(ev) => { setData(ev.target.value); setError(""); }} /></Camp>
+          <Camp l={`Persones (màx. ${proto.max})`}><input type="number" min="1" max={proto.max} step="1" value={persones} onChange={(ev) => setPersones(ev.target.value)} /></Camp>
         </>
       ) : (
         <>
-          <Camp l="Data"><input type="date" value={data} onChange={(ev) => setData(ev.target.value)} /></Camp>
-          <div className="camp2"><Camp l="Inici"><input type="time" value={ini} onChange={(ev) => setIni(ev.target.value)} /></Camp><Camp l="Fi"><input type="time" value={fi} onChange={(ev) => setFi(ev.target.value)} /></Camp></div>
+          <Camp l="Data"><input type="date" value={data} min={avui()} onChange={(ev) => { setData(ev.target.value); setError(""); }} /></Camp>
+          <div className="camp2"><Camp l="Inici"><input type="time" value={ini} onChange={(ev) => { setIni(ev.target.value); setError(""); }} /></Camp><Camp l="Fi"><input type="time" value={fi} onChange={(ev) => { setFi(ev.target.value); setError(""); }} /></Camp></div>
           <label className="check"><input type="checkbox" checked={periodica} onChange={(ev) => setPeriodica(ev.target.checked)} /> Reserva periòdica (mateixa franja cada setmana)</label>
           {periodica && (() => { const n = setmanesFinsFiCurs(data).length; return (
             <p className="modal-note" style={{ margin: "0 0 10px" }}>Es reservarà cada <b>{DIES[(new Date(data + "T00:00:00").getDay() + 6) % 7] || "setmana"}</b> fins al final de curs ({dfmt(CURS.fi)}): <b>{n} setmanes</b>, sense festius ni vacances. Les setmanes que ja estiguin ocupades se saltaran.</p>
@@ -1999,18 +2142,20 @@ function FormEspai({ e, rol, usuari, preset, onClose, onSubmit, profes = PROFES,
       <Camp l="Motiu"><textarea rows="2" value={motiu} onChange={(ev) => setMotiu(ev.target.value)} /></Camp>
       {fora ? <p className="modal-note">Espai <b>fora d'horari</b>: la validarà {responsableNom ? <b>{responsableNom}</b> : "el professorat responsable de l'espai"}, responsable de l'espai, que en rebrà un avís per correu. {proto.nota}</p>
         : (esAlumne ? <p className="modal-note">Com a alumne no pots reservar espais dins d'horari lectiu. Contacta amb el professorat.</p> : <p className="modal-note">El professorat de l'assignatura confirma la reserva automàticament.</p>)}
+      {error && <p className="form-err" role="alert">{error}</p>}
       <div className="modal-act"><button className="btn ghost" onClick={onClose}>Cancel·la</button>
-        <button className="btn prim" disabled={!fora && esAlumne} onClick={() => onSubmit({ tipus: "espai", ref: e.nom, refNom: e.nom, periodica, persones: fora ? persones : undefined, data, torn: ini < "15:00" ? "mati" : "tarda", ini, fi, motiu, assignatura: assig, professors: profs, professor: profs[0] || "", foraHorari: fora })}>{rol === "Professor" && !fora ? "Confirma reserva" : "Envia sol·licitud"}</button>
+        <button className="btn prim" disabled={(!fora && esAlumne) || enviant} onClick={envia}>{enviant ? "Enviant…" : confirmaDirecte ? "Confirma reserva" : "Envia sol·licitud"}</button>
       </div>
     </Modal>
   );
 }
 
 /* ---------------- FORA D'HORARI ---------------- */
-function ForaHorari({ espais, material, reserves, crearReserva, rol, usuari, profes, assignatures, assigProfs = {}, protocols = PROTOCOLS }) {
+function ForaHorari({ espais, material, reserves, crearReserva, rol, usuari, email, profes, assignatures, assigProfs = {}, protocols = PROTOCOLS, horari = [] }) {
   const aules = useMemo(() => espais.filter((e) => e.foraHorari), [espais]);
   const maletes = useMemo(() => material.filter((m) => m.maleta), [material]);
-  // Disponibilitat d'avui (les maletes es reserven dia a dia)
+  // Disponibilitat d'avui, només com a orientació: el formulari comprova la
+  // de les dates que es triïn
   const ocupacioFora = useMemo(() => ocupacioPeriode(reserves, avui(), avui(), "00:00", "23:59"), [reserves]);
   const [sel, setSel] = useState(null);
   const [selM, setSelM] = useState(null);
@@ -2054,13 +2199,13 @@ function ForaHorari({ espais, material, reserves, crearReserva, rol, usuari, pro
           return (
             <button key={m.codi} className="card" onClick={() => setSelM(m)}>
               <div className="card-top"><span className="codi">{m.codi}</span><Estat estat={lliures ? "Disponible" : "Prestat"} /></div>
-              <div className="card-nom">{m.nom}</div><div className="stock"><b style={{ color: lliures ? BRAND.blau : BRAND.vermell }}>{lliures}</b> / {m.unitats} lliures</div>
+              <div className="card-nom">{m.nom}</div><div className="stock"><b style={{ color: lliures ? TEXT.blau : BRAND.vermell }}>{lliures}</b> / {m.unitats} lliures avui</div>
             </button>
           );
         })}
       </div>
-      {sel && <FormEspai e={sel} rol={rol} usuari={usuari} profes={profes} assignatures={assignatures} assigProfs={assigProfs} protocols={protocols} onClose={() => setSel(null)} onSubmit={crearReserva} />}
-      {selM && <FormMaterial m={selM} rol={rol} usuari={usuari} profes={profes} assignatures={assignatures} assigProfs={assigProfs} onClose={() => setSelM(null)} onSubmit={crearReserva} />}
+      {sel && <FormEspai e={sel} rol={rol} usuari={usuari} email={email} reserves={reserves} horari={horari} profes={profes} assignatures={assignatures} assigProfs={assigProfs} protocols={protocols} onClose={() => setSel(null)} onSubmit={crearReserva} />}
+      {selM && <FormMaterial m={selM} rol={rol} usuari={usuari} reserves={reserves} profes={profes} assignatures={assignatures} assigProfs={assigProfs} onClose={() => setSelM(null)} onSubmit={crearReserva} />}
     </div>
   );
 }
@@ -2085,7 +2230,7 @@ function Solicituds({ pendents, enPrestec, potAprovar, resolReserva, resolMolts,
             return (
               <div key={g.lot} className="lot">
                 <div className="lot-h">
-                  <div className="lot-t">Llista de {first.sol} · {first.data} · {first.ini}–{first.fi}{first.assignatura ? ` · ${first.assignatura}` : ""}{(first.professors && first.professors.length) ? ` · ${first.professors.join(", ")}` : first.professor ? ` · ${first.professor}` : ""}<span className="lot-n">{g.items.length} ítems</span></div>
+                  <div className="lot-t">Llista de {first.sol} · {rangDates(first)}{first.assignatura ? ` · ${first.assignatura}` : ""}{(first.professors && first.professors.length) ? ` · ${first.professors.join(", ")}` : first.professor ? ` · ${first.professor}` : ""}<span className="lot-n">{g.items.length} ítems</span></div>
                   <div className="sol-act"><button className="btn danger-ghost sm" onClick={() => resolMolts(ids, "rebutjada")}>Rebutja tota</button><button className="btn prim sm" onClick={() => resolMolts(ids, "confirmada")}>Aprova tota la llista</button></div>
                 </div>
                 {g.items.map((r) => (
@@ -2141,7 +2286,7 @@ function Devolucions({ enPrestec, potAprovar, registrarRetorn }) {
           return (
             <div key={g.lot || first.id} className="lot prestec">
               <div className="lot-h">
-                <div className="lot-t">{llista ? "Llista de " : ""}{first.sol} · {first.data} · {first.ini}–{first.fi}{first.assignatura ? ` · ${first.assignatura}` : ""}
+                <div className="lot-t">{llista ? "Llista de " : ""}{first.sol} · {rangDates(first)}{first.assignatura ? ` · ${first.assignatura}` : ""}
                   {llista ? <span className="lot-n">{g.items.length} ítems</span> : <span className="lot-n">{first.refNom}{first.quantitat ? ` ×${first.quantitat}` : ""}</span>}</div>
                 <AccionsRetorn ids={ids} registrarRetorn={registrarRetorn} etiqueta="tot" />
               </div>
@@ -2199,10 +2344,16 @@ function Reparacions({ incidencies, setMaterial, notifica }) {
     setMaterial((ms) => ms.map((m) => (m.codi === codi ? { ...m, estat } : m)));
     if (!DEMO) db.actualitzaMaterial(codi, { estat }).catch((e) => notifica("Error desant: " + e.message));
   };
+  // La nota es desa un moment després de deixar d'escriure. Abans el
+  // temporitzador es perdia a cada tecla i s'enviava una escriptura per lletra.
+  const temps = useRef({});
   const nota = (codi, v) => {
-    let nova = null;
-    setMaterial((ms) => ms.map((m) => { if (m.codi !== codi) return m; nova = { ...(m.incidencia || {}), nota: v }; return { ...m, incidencia: nova }; }));
-    if (!DEMO) clearTimeout(nota._t), (nota._t = setTimeout(() => db.actualitzaMaterial(codi, { incidencia: nova }).catch(() => {}), 800));
+    const m0 = incidencies.find((m) => m.codi === codi);
+    const nova = { ...((m0 && m0.incidencia) || {}), nota: v };
+    setMaterial((ms) => ms.map((m) => (m.codi === codi ? { ...m, incidencia: nova } : m)));
+    if (DEMO) return;
+    clearTimeout(temps.current[codi]);
+    temps.current[codi] = setTimeout(() => db.actualitzaMaterial(codi, { incidencia: nova }).catch((e) => notifica("No s'ha desat la nota: " + e.message)), 800);
   };
   const nRep = incidencies.filter((m) => m.estat === "Reparació").length;
   const nPer = incidencies.filter((m) => m.estat === "Perdut").length;
@@ -2249,16 +2400,16 @@ function Historial({ reserves, onEdit }) {
     <div>
       <h2 className="h2">Historial i traçabilitat</h2>
       <p className="nota">Clica una reserva per veure'n el detall; si la gestiones tu, també la pots editar o anul·lar. {reserves.length} registres.</p>
-      <table className="tbl"><thead><tr><th>Tipus</th><th>Referència</th><th>Assignatura</th><th>Sol·licitant</th><th>Data</th><th>Franja</th><th>Estat</th></tr></thead>
+      <div className="tblwrap"><table className="tbl"><thead><tr><th>Tipus</th><th>Referència</th><th>Assignatura</th><th>Sol·licitant</th><th>Data</th><th>Franja</th><th>Estat</th></tr></thead>
         <tbody>{mostra.map((r) => (
-          <tr key={r.id} className="trclic" onClick={() => onEdit && onEdit(r)}><td>{r.tipus === "material" ? "Material" : "Espai"}{r.foraHorari ? " · fora" : ""}</td><td>{r.refNom}{r.quantitat ? ` ×${r.quantitat}` : ""}</td><td>{r.assignatura || "—"}</td><td>{r.sol}</td><td>{r.data}{(r.dataFi && r.dataFi !== r.data) ? ` → ${r.dataFi}` : ""}</td><td>{r.ini}–{r.fi}</td><td><Estat estat={estatVis(r.estat)} label={r.estat} /></td></tr>
-        ))}</tbody></table>
+          <tr key={r.id} className="trclic" onClick={() => onEdit && onEdit(r)}><td>{r.tipus === "material" ? "Material" : "Espai"}{r.foraHorari ? " · fora" : ""}</td><td>{r.refNom}{r.quantitat ? ` ×${r.quantitat}` : ""}</td><td>{r.assignatura || "—"}</td><td>{r.sol}</td><td>{r.data}{(r.dataFi && r.dataFi !== r.data) ? ` → ${r.dataFi}` : ""}</td><td>{r.ini}–{r.fi}</td><td><Estat estat={estatVis(r.estat)} /></td></tr>
+        ))}</tbody></table></div>
       {reserves.length > limit && <button className="btn ghost" style={{ width: "100%", marginTop: 12 }} onClick={() => setLimit((l) => l + 100)}>Mostra'n més ({reserves.length - limit} restants)</button>}
     </div>
   );
 }
 
-function EditReserva({ r, onClose, onSave, onAnular, espais = [], nomesLectura = false }) {
+function EditReserva({ r, onClose, onSave, onAnular, espais = [], nomesLectura = false, esAlumne = false }) {
   const [ref, setRef] = useState(r.ref);
   const [quant, setQuant] = useState(r.quantitat || 1);
   const [data, setData] = useState(r.data);
@@ -2267,10 +2418,19 @@ function EditReserva({ r, onClose, onSave, onAnular, espais = [], nomesLectura =
   const [fi, setFi] = useState(r.fi);
   const [motiu, setMotiu] = useState(r.motiu || "");
   const [confirma, setConfirma] = useState(false);
-  const anul = r.estat === "anul·lada" || nomesLectura;
+  // Què es pot fer, d'acord amb el que permet la base de dades:
+  //  · personal del centre: editar les reserves actives i anul·lar les que no s'han recollit
+  //  · alumnat: només anul·lar les seves, pendents o aprovades; per canviar
+  //    dates cal anul·lar-la i fer-ne una de nova (el professorat l'ha de tornar a validar)
+  //  · una reserva tancada (retornada, rebutjada, trencada…) ja no es toca:
+  //    és l'historial i, si hi va haver incidència, n'és el registre
+  const activa = ["pendent", "confirmada", "prestec"].includes(r.estat);
+  const potAnular = !nomesLectura && ["pendent", "confirmada"].includes(r.estat);
+  const potEditar = !nomesLectura && !esAlumne && activa;
+  const anul = !potEditar;
   return (
-    <Modal onClose={onClose} titol={`${nomesLectura ? "Detall de la reserva" : "Editar reserva"} · ${r.refNom}`}>
-      <p className="modal-sub">{r.tipus === "material" ? "Material" : "Espai"}{r.quantitat ? ` ×${r.quantitat}` : ""} · {r.sol} · <Estat estat={estatVis(r.estat)} label={r.estat} /></p>
+    <Modal onClose={onClose} titol={`${potEditar ? "Editar reserva" : "Detall de la reserva"} · ${r.refNom}`}>
+      <p className="modal-sub">{r.tipus === "material" ? "Material" : "Espai"}{r.quantitat ? ` ×${r.quantitat}` : ""} · {r.sol} · <Estat estat={estatVis(r.estat)} /></p>
       {r.tipus === "espai" && espais.length > 0 && (
         <Camp l="Espai"><select value={ref} disabled={anul} onChange={(e) => setRef(e.target.value)}>
           {(espais.some((e) => e.nom === ref) ? espais : [{ nom: ref }, ...espais]).map((e) => <option key={e.nom}>{e.nom}</option>)}
@@ -2282,19 +2442,22 @@ function EditReserva({ r, onClose, onSave, onAnular, espais = [], nomesLectura =
       <div className="camp2"><Camp l="Del dia"><input type="date" value={data} disabled={anul} onChange={(e) => { const v = e.target.value; setData(v); if (v > dataFi) setDataFi(v); }} /></Camp><Camp l="Fins al dia"><input type="date" value={dataFi} min={data} disabled={anul} onChange={(e) => setDataFi(e.target.value)} /></Camp></div>
       <div className="camp2"><Camp l={dataFi > data ? "Hora de recollida" : "Inici"}><input type="time" value={ini} disabled={anul} onChange={(e) => setIni(e.target.value)} /></Camp><Camp l={dataFi > data ? "Hora de retorn" : "Fi"}><input type="time" value={fi} disabled={anul} onChange={(e) => setFi(e.target.value)} /></Camp></div>
       <Camp l="Motiu"><textarea rows="2" value={motiu} disabled={anul} onChange={(e) => setMotiu(e.target.value)} /></Camp>
-      {confirma && <p className="modal-note" style={{ background: "#fdecec" }}>Segur que vols anul·lar aquesta reserva? Alliberarà el recurs i es notificarà el sol·licitant.</p>}
+      {confirma && <p className="modal-note" style={{ background: "#fdecec" }}>Segur que vols anul·lar aquesta reserva? L'espai o el material quedarà lliure per a una altra persona.</p>}
       {nomesLectura && <p className="modal-note">Aquesta reserva és d'una altra persona: la pots consultar, però no modificar.</p>}
+      {!nomesLectura && esAlumne && activa && <p className="modal-note">{r.estat === "prestec"
+        ? "Ja tens aquest material: quan el tornis, el professorat en registrarà la devolució."
+        : "Per canviar dates o hores, anul·la-la i fes-ne una de nova: el professorat l'haurà de tornar a validar."}</p>}
+      {!nomesLectura && !esAlumne && r.estat === "prestec" && <p className="modal-note">El material ja s'ha recollit: no s'anul·la, se'n registra la devolució a «Sol·licituds».</p>}
+      {!nomesLectura && !activa && <p className="modal-note">Aquesta reserva està tancada ({estatVis(r.estat).toLowerCase()}): queda a l'historial i ja no es pot modificar.</p>}
       <div className="modal-act" style={{ justifyContent: "space-between" }}>
-        {nomesLectura
-          ? <span />
-          : !anul
-            ? (confirma
-              ? <button className="btn danger" onClick={onAnular}>Sí, anul·la</button>
-              : <button className="btn danger-ghost" onClick={() => setConfirma(true)}>Anul·lar reserva</button>)
-            : <span className="nota" style={{ margin: 0 }}>Aquesta reserva està anul·lada.</span>}
+        {potAnular
+          ? (confirma
+            ? <button className="btn danger" onClick={onAnular}>Sí, anul·la</button>
+            : <button className="btn danger-ghost" onClick={() => setConfirma(true)}>Anul·lar reserva</button>)
+          : <span />}
         <div style={{ display: "flex", gap: 10 }}>
           <button className="btn ghost" onClick={onClose}>Tanca</button>
-          {!anul && <button className="btn prim" onClick={() => onSave({ data, dataFi, ini, fi, motiu, ...(r.tipus === "espai" ? { ref, refNom: ref } : { quantitat: quant }) })}>Desa canvis</button>}
+          {potEditar && <button className="btn prim" onClick={() => onSave({ data, dataFi, ini, fi, motiu, ...(r.tipus === "espai" ? { ref, refNom: ref } : { quantitat: quant }) })}>Desa canvis</button>}
         </div>
       </div>
     </Modal>
@@ -2314,18 +2477,33 @@ function Admin({ material, setMaterial, notifica }) {
     if (!q) return material;
     return material.filter((m) => m.codi.toLowerCase().includes(q) || (m.nom || "").toLowerCase().includes(q) || (m.marca || "").toLowerCase().includes(q) || (m.ubic || "").toLowerCase().includes(q));
   }, [material, cerca]);
-  const cats = ["Vídeo", "Òptiques", "Àudio", "Realització", "Il·luminació", "DJ / Música", "Maletes préstec"];
+  // Les categories surten de l'inventari real (abans era una llista fixa que
+  // no coincidia amb la de la base de dades)
+  const cats = useMemo(() => [...new Set([...material.map((m) => m.cat).filter(Boolean), "Maletes préstec"])].sort((a, b) => a.localeCompare(b, "ca")), [material]);
+  const ESTATS_MAT = ["Disponible", "Prestat", "Reparació", "Perdut"];
+  const [perEsborrar, setPerEsborrar] = useState(null);
 
   const afegir = () => {
-    if (!nou.codi || !nou.nom) return notifica("Cal com a mínim CODI i nom.");
-    if (material.some((m) => m.codi === nou.codi)) return notifica("Ja existeix aquest CODI.");
-    const nouMat = { ...nou, unitats: +nou.unitats || 1, estat: "Disponible" };
+    const codi = nou.codi.trim(), nom = nou.nom.trim(), u = Number(nou.unitats);
+    if (!codi || !nom) return notifica("Cal com a mínim CODI i nom.");
+    if (material.some((m) => m.codi.toLowerCase() === codi.toLowerCase())) return notifica("Ja existeix aquest CODI.");
+    if (!Number.isInteger(u) || u < 1) return notifica("Les unitats han de ser un nombre enter, com a mínim 1.");
+    const nouMat = { ...nou, codi, nom, unitats: u, estat: "Disponible", maleta: nou.cat === "Maletes préstec" };
     setMaterial((m) => [nouMat, ...m]);
-    setNou({ codi: "", nom: "", cat: "Vídeo", marca: "", unitats: 1, ubic: "", codiBarres: "" }); notifica("Material afegit.");
-    if (!DEMO) db.afegeixMaterial(nouMat).catch((e) => notifica("Error desant: " + e.message));
+    setNou({ codi: "", nom: "", cat: nou.cat, marca: "", unitats: 1, ubic: "", codiBarres: "" }); notifica("Material afegit.");
+    if (!DEMO) db.afegeixMaterial(nouMat).catch((e) => { setMaterial((m) => m.filter((x) => x.codi !== codi)); notifica("No s'ha afegit: " + e.message); });
   };
-  const eliminar = (codi) => { setMaterial((m) => m.filter((x) => x.codi !== codi)); notifica("Material eliminat."); if (!DEMO) db.esborraMaterial(codi).catch((e) => notifica("Error desant: " + e.message)); };
-  const upd = (codi, patch) => { setMaterial((m) => m.map((x) => (x.codi === codi ? { ...x, ...patch } : x))); if (!DEMO) db.actualitzaMaterial(codi, patch).catch((e) => notifica("Error desant: " + e.message)); };
+  const eliminar = (codi) => {
+    const abans = material;
+    setMaterial((m) => m.filter((x) => x.codi !== codi)); setPerEsborrar(null); notifica("Material eliminat.");
+    if (!DEMO) db.esborraMaterial(codi).catch((e) => { setMaterial(abans); notifica("No s'ha esborrat: " + e.message); });
+  };
+  const upd = (codi, patch) => {
+    const abans = material;
+    setMaterial((m) => m.map((x) => (x.codi === codi ? { ...x, ...patch } : x)));
+    if (!DEMO) db.actualitzaMaterial(codi, patch).catch((e) => { setMaterial(abans); notifica("No s'ha desat: " + e.message); });
+  };
+  const unitatsValides = (n) => (!Number.isInteger(n) || n < 0 ? "Les unitats han de ser un nombre enter (0 o més)." : null);
 
   const COLS = ["codi", "qr", "nom", "cat", "marca", "unitats", "ubic", "estat", "codiBarres"];
   const exportaCSV = async () => {
@@ -2344,10 +2522,18 @@ function Admin({ material, setMaterial, notifica }) {
     const Papa = await carregaPapa();
     const XLSX = await carregaXLSX();
     const fin = (rows) => {
-      const nets = rows.filter((r) => r.codi).map((r) => ({
-        codi: String(r.codi).trim(), nom: r.nom || "", cat: r.cat || "Altres", marca: r.marca || "",
-        unitats: +r.unitats || 1, ubic: r.ubic || "", estat: r.estat || "", codiBarres: r.codiBarres ? String(r.codiBarres) : "",
-      }));
+      // Una columna absent o una cel·la buida vol dir «no ho canviïs». Abans,
+      // sense columna de categoria tot passava a «Altres», i sense columna
+      // d'unitats tot el material passava a tenir 1 unitat.
+      const txt = (x) => (x === undefined || x === null ? "" : String(x).trim());
+      const nets = rows.filter((r) => txt(r.codi)).map((r) => {
+        const u = txt(r.unitats) === "" ? undefined : Number(r.unitats);
+        const est = ESTATS_MAT.find((s) => s.toLowerCase() === txt(r.estat).toLowerCase());
+        return {
+          codi: txt(r.codi), nom: txt(r.nom), cat: txt(r.cat), marca: txt(r.marca),
+          unitats: Number.isInteger(u) && u >= 0 ? u : undefined, ubic: txt(r.ubic), estat: est || "", codiBarres: txt(r.codiBarres),
+        };
+      });
       if (!nets.length) return notifica("No s'han trobat files amb columna 'codi'.");
       const actuals = new Map(material.map((m) => [m.codi, m]));
       const codisNous = new Set(nets.map((n) => n.codi));
@@ -2368,26 +2554,29 @@ function Admin({ material, setMaterial, notifica }) {
   const aplicaImportacio = () => {
     const { nets } = previsualitza;
     const perCodi = new Map(nets.map((n) => [n.codi, n]));
-    setMaterial((ms) => {
-      const actualitzat = ms.map((m) => {
-        const n = perCodi.get(m.codi);
-        if (!n) return m;
-        return {
-          ...m,
-          nom: n.nom || m.nom, cat: n.cat || m.cat, marca: n.marca || m.marca,
-          unitats: n.unitats || m.unitats, ubic: n.ubic || m.ubic,
-          // es conserven estat i incidència tret que el fitxer els indiqui explícitament
-          estat: n.estat || m.estat,
-          codiBarres: n.codiBarres || m.codiBarres,
-        };
-      });
-      const existents = new Set(ms.map((m) => m.codi));
-      const afegits = nets.filter((n) => !existents.has(n.codi)).map((n) => ({ ...n, estat: n.estat || "Disponible", maleta: (n.cat || "").toLowerCase().includes("malet") }));
-      return [...afegits, ...actualitzat];
+    // Es combina amb el que ja hi ha i s'envia el resultat sencer: el fitxer
+    // només canvia el que porta escrit (una cel·la buida no esborra res)
+    const combina = (m, n) => ({
+      ...m,
+      nom: n.nom || m.nom, cat: n.cat || m.cat, marca: n.marca || m.marca,
+      unitats: n.unitats !== undefined ? n.unitats : m.unitats, ubic: n.ubic || m.ubic,
+      estat: n.estat || m.estat, codiBarres: n.codiBarres || m.codiBarres,
     });
-    notifica(`Importació aplicada: ${previsualitza.nous} nous, ${previsualitza.actualitzats} actualitzats.`);
-    if (!DEMO) db.importaMaterial(nets).catch((e) => notifica("Error desant: " + e.message));
+    const actualitzats = material.filter((m) => perCodi.has(m.codi)).map((m) => combina(m, perCodi.get(m.codi)));
+    const existents = new Set(material.map((m) => m.codi));
+    const afegits = nets.filter((n) => !existents.has(n.codi)).map((n) => ({
+      ...n, nom: n.nom || n.codi, cat: n.cat || "Altres", marca: n.marca || "—", unitats: n.unitats !== undefined ? n.unitats : 1,
+      ubic: n.ubic || "Magatzem", estat: n.estat || "Disponible", maleta: (n.cat || "").toLowerCase().includes("malet"),
+    }));
+    const perCodiNou = new Map(actualitzats.map((m) => [m.codi, m]));
+    const abans = material;
+    setMaterial((ms) => [...afegits, ...ms.map((m) => perCodiNou.get(m.codi) || m)]);
     setPrevisualitza(null);
+    if (DEMO) return notifica(`Importació aplicada: ${afegits.length} nous, ${actualitzats.length} actualitzats.`);
+    notifica("Desant la importació…");
+    db.importaMaterial([...afegits, ...actualitzats])
+      .then(() => notifica(`Importació desada: ${afegits.length} nous, ${actualitzats.length} actualitzats.`))
+      .catch((e) => { setMaterial(abans); notifica("No s'ha desat la importació: " + e.message); });
   };
 
   return (
@@ -2402,38 +2591,39 @@ function Admin({ material, setMaterial, notifica }) {
           <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{ display: "none" }} onChange={(e) => { if (e.target.files[0]) importa(e.target.files[0]); e.target.value = ""; }} />
         </div>
       </div>
-      <p className="nota">Edita qualsevol cel·la. En importar, l'inventari <b>s'actualitza per codi</b>: es respecten els estats (prestat, reparació) i el que no aparegui al fitxer no s'esborra. Veuràs un resum abans d'aplicar.</p>
+      <p className="nota">Edita qualsevol cel·la: es desa quan en surts o prems Retorn. En importar, l'inventari <b>s'actualitza per codi</b>: només canvia el que el fitxer porta escrit, es respecten els estats (prestat, reparació) i el que no aparegui al fitxer no s'esborra. Veuràs un resum abans d'aplicar.</p>
       <div className="addrow">
-        <input placeholder="CODI" value={nou.codi} onChange={(e) => setNou({ ...nou, codi: e.target.value })} />
-        <input placeholder="Nom" value={nou.nom} onChange={(e) => setNou({ ...nou, nom: e.target.value })} />
-        <select value={nou.cat} onChange={(e) => setNou({ ...nou, cat: e.target.value })}>{cats.map((c) => <option key={c}>{c}</option>)}</select>
-        <input placeholder="Marca" value={nou.marca} onChange={(e) => setNou({ ...nou, marca: e.target.value })} />
-        <input type="number" min="1" style={{ width: 64 }} value={nou.unitats} onChange={(e) => setNou({ ...nou, unitats: e.target.value })} />
-        <input placeholder="Ubicació" value={nou.ubic} onChange={(e) => setNou({ ...nou, ubic: e.target.value })} />
-        <input placeholder="Codi barres/QR" value={nou.codiBarres} onChange={(e) => setNou({ ...nou, codiBarres: e.target.value })} />
+        <input aria-label="Codi del material nou" placeholder="CODI" value={nou.codi} onChange={(e) => setNou({ ...nou, codi: e.target.value })} />
+        <input aria-label="Nom del material nou" placeholder="Nom" value={nou.nom} onChange={(e) => setNou({ ...nou, nom: e.target.value })} />
+        <select aria-label="Categoria del material nou" value={nou.cat} onChange={(e) => setNou({ ...nou, cat: e.target.value })}>{[...new Set([nou.cat, ...cats])].map((c) => <option key={c}>{c}</option>)}</select>
+        <input aria-label="Marca del material nou" placeholder="Marca" value={nou.marca} onChange={(e) => setNou({ ...nou, marca: e.target.value })} />
+        <input aria-label="Unitats del material nou" type="number" min="1" step="1" style={{ width: 64 }} value={nou.unitats} onChange={(e) => setNou({ ...nou, unitats: e.target.value })} />
+        <input aria-label="Ubicació del material nou" placeholder="Ubicació" value={nou.ubic} onChange={(e) => setNou({ ...nou, ubic: e.target.value })} />
+        <input aria-label="Codi de barres del material nou" placeholder="Codi barres/QR" value={nou.codiBarres} onChange={(e) => setNou({ ...nou, codiBarres: e.target.value })} />
         <button className="btn prim sm" onClick={afegir}>Afegeix</button>
       </div>
       <div className="filtres">
-        <input className="cercabox" placeholder="Cerca per nom, codi, marca o ubicació…" value={cerca} onChange={(e) => { setCerca(e.target.value); setLimit(50); }} />
+        <input className="cercabox" aria-label="Cerca a l'inventari" placeholder="Cerca per nom, codi, marca o ubicació…" value={cerca} onChange={(e) => { setCerca(e.target.value); setLimit(50); }} />
         <span className="nota" style={{ margin: 0, alignSelf: "center" }}>{visibles.length} de {material.length}</span>
       </div>
       <div className="tblwrap">
-        <table className="tbl"><thead><tr><th>CODI</th><th>Codi QR</th><th>Nom</th><th>Cat.</th><th>Marca</th><th>Uni.</th><th>Ubicació</th><th>Estat</th><th>Codi barres (opc.)</th><th></th></tr></thead>
+        <table className="tbl"><thead><tr><th>CODI</th><th>Codi QR</th><th>Nom</th><th>Cat.</th><th>Marca</th><th>Uni.</th><th>Ubicació</th><th>Estat</th><th>Codi barres (opc.)</th><th><span className="sr">Esborra</span></th></tr></thead>
           <tbody>{visibles.slice(0, limit).map((m) => (
             <tr key={m.codi}>
               <td className="mono">{m.codi}</td>
-              <td className="mono qrcell">{qrDe(m.codi)}<button className="qbtn" title="Veure/imprimir QR" onClick={() => setQrItem(m)}>▣</button></td>
-              <td><input className="cell" value={m.nom} onChange={(e) => upd(m.codi, { nom: e.target.value })} /></td>
-              <td><select className="cell" value={m.cat} onChange={(e) => upd(m.codi, { cat: e.target.value })}>{[...new Set([...cats, m.cat])].map((c) => <option key={c}>{c}</option>)}</select></td>
-              <td><input className="cell" value={m.marca} onChange={(e) => upd(m.codi, { marca: e.target.value })} /></td>
-              <td><input className="cell" type="number" min="0" style={{ width: 52 }} value={m.unitats} onChange={(e) => upd(m.codi, { unitats: +e.target.value })} /></td>
-              <td><input className="cell" value={m.ubic} onChange={(e) => upd(m.codi, { ubic: e.target.value })} /></td>
-              <td><select className="cell" value={m.estat} onChange={(e) => upd(m.codi, { estat: e.target.value })}>{["Disponible", "Prestat", "Reparació", "Perdut"].map((s) => <option key={s}>{s}</option>)}</select></td>
-              <td><input className="cell" placeholder="—" value={m.codiBarres || ""} onChange={(e) => upd(m.codi, { codiBarres: e.target.value })} /></td>
-              <td><button className="x" onClick={() => eliminar(m.codi)}>✕</button></td>
+              <td className="mono qrcell">{qrDe(m.codi)}<button className="qbtn" title="Veure/imprimir QR" aria-label={`QR de ${m.codi}`} onClick={() => setQrItem(m)}>▣</button></td>
+              <td><CellaEditable valor={m.nom} valida={(v) => (v ? null : "El nom no pot quedar buit.")} onDesa={(v, err) => err ? notifica(err) : upd(m.codi, { nom: v })} /></td>
+              <td><select className="cell" aria-label={`Categoria de ${m.codi}`} value={m.cat} onChange={(e) => upd(m.codi, { cat: e.target.value })}>{[...new Set([...cats, m.cat])].map((c) => <option key={c}>{c}</option>)}</select></td>
+              <td><CellaEditable valor={m.marca} onDesa={(v) => upd(m.codi, { marca: v })} /></td>
+              <td><CellaEditable tipus="number" valor={m.unitats} style={{ width: 52 }} valida={unitatsValides} onDesa={(v, err) => err ? notifica(err) : upd(m.codi, { unitats: v })} /></td>
+              <td><CellaEditable valor={m.ubic} onDesa={(v) => upd(m.codi, { ubic: v })} /></td>
+              <td><select className="cell" aria-label={`Estat de ${m.codi}`} value={m.estat} onChange={(e) => upd(m.codi, { estat: e.target.value })}>{ESTATS_MAT.map((s) => <option key={s}>{s}</option>)}</select></td>
+              <td><CellaEditable valor={m.codiBarres || ""} placeholder="—" onDesa={(v) => upd(m.codi, { codiBarres: v })} /></td>
+              <td><button className="x" aria-label={`Esborra ${m.codi}`} onClick={() => setPerEsborrar(m)}>✕</button></td>
             </tr>
           ))}</tbody></table>
       </div>
+      {perEsborrar && <Confirma titol="Esborrar material" text={<>Segur que vols esborrar <b>{perEsborrar.nom}</b> ({perEsborrar.codi}) de l'inventari? No es pot desfer. Les reserves que en tingui es conserven a l'historial, però el material deixarà d'aparèixer per reservar.</>} onNo={() => setPerEsborrar(null)} onSi={() => eliminar(perEsborrar.codi)} />}
       {visibles.length > limit && (
         <button className="btn ghost" style={{ width: "100%", marginTop: 12 }} onClick={() => setLimit((l) => l + 100)}>
           Mostra'n més ({visibles.length - limit} restants)
@@ -2472,11 +2662,15 @@ function ModalQR({ m, onClose }) {
   );
 }
 
+// El full d'etiquetes s'escriu com a HTML: el nom i el codi s'han d'escapar.
+// Abans, un nom de material amb codi HTML s'executava dins la finestra,
+// amb accés a la sessió de qui imprimia.
+const escHTML = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 function imprimirQRs(items) {
   const cel = items.map((m) => {
     const val = qrDe(m.codi);
     const src = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(val)}`;
-    return `<div class="et"><img src="${src}"><div class="c">${m.codi}</div><div class="n">${(m.nom || "").slice(0, 34)}</div></div>`;
+    return `<div class="et"><img src="${escHTML(src)}" alt=""><div class="c">${escHTML(m.codi)}</div><div class="n">${escHTML((m.nom || "").slice(0, 34))}</div></div>`;
   }).join("");
   const w = window.open("", "_blank");
   if (!w) return;
@@ -2491,22 +2685,22 @@ function imprimirQRs(items) {
 }
 
 /* ---------------- PROFESSORAT I ASSIGNATURES ---------------- */
-function Persones({ profes, setProfes, alumnes, setAlumnes, assignatures, setAssignatures, espais, setEspais, notifica, rol }) {
+function Persones({ profes, setProfes, alumnes, setAlumnes, assignatures, setAssignatures, espais, setEspais, notifica, rol, staff = [] }) {
   return (
     <div>
       <h2 className="h2">Edició pestanyes</h2>
-      <p className="nota">Edita el professorat i les assignatures dels desplegables de reserva, i els espais que apareixen a "Reserva d'espais".</p>
+      <p className="nota">Edita el professorat i les assignatures dels desplegables de reserva, i els espais que apareixen a "Reserva d'espais". Els canvis es desen a la base de dades.</p>
       <div className="two-col">
         <EditProfes profes={profes} setProfes={setProfes} notifica={notifica} rol={rol} />
-        <EditList titol="Assignatures" items={assignatures} setItems={setAssignatures} placeholder="Nom de l'assignatura…" notifica={notifica} />
+        <EditAssignatures items={assignatures} setItems={setAssignatures} notifica={notifica} />
       </div>
-      {rol === "Administrador" && <div style={{ marginTop: 22 }}><GestioAlumnat alumnes={alumnes} setAlumnes={setAlumnes} notifica={notifica} /></div>}
+      {rol === "Administrador" && <div style={{ marginTop: 22 }}><GestioAlumnat alumnes={alumnes} setAlumnes={setAlumnes} notifica={notifica} staff={staff} profes={profes} /></div>}
       <div style={{ marginTop: 22 }}><EditEspais espais={espais} setEspais={setEspais} notifica={notifica} /></div>
     </div>
   );
 }
 
-function GestioAlumnat({ alumnes, setAlumnes, notifica }) {
+function GestioAlumnat({ alumnes, setAlumnes, notifica, staff = [], profes = [] }) {
   const fileRef = useRef(null);
   const COLS = ["nom", "email", "grup"];
   const exportaCSV = async () => {
@@ -2524,15 +2718,27 @@ function GestioAlumnat({ alumnes, setAlumnes, notifica }) {
     const Papa = await carregaPapa();
     const XLSX = await carregaXLSX();
     const fin = (rows) => {
-      const nets = rows.map((r) => ({ nom: (r.nom || r.Nom || "").trim(), email: (r.email || r.Email || r.correu || "").trim(), grup: (r.grup || r.Grup || "").trim() }))
+      const t = (x) => String(x ?? "").trim();
+      const totes = rows.map((r) => ({ nom: t(r.nom || r.Nom), email: t(r.email || r.Email || r.correu).toLowerCase(), grup: t(r.grup || r.Grup) }))
         .filter((a) => a.nom && a.email);
-      if (!nets.length) return notifica("No s'han trobat files amb columnes 'nom' i 'email'.");
-      setAlumnes(nets);
-      if (DEMO) return notifica(`Alumnat importat: ${nets.length} registres.`);
+      // Es descarten els correus de fora del centre (farien fallar tota la
+      // importació) i els del personal: importar-los com a alumnes els
+      // trauria els permisos de professorat o de consergeria.
+      const personal = new Set([...staff, ...profes.map((p) => p.email)].map((e) => String(e).toLowerCase()));
+      const deFora = totes.filter((a) => !/^[^@\s]+@itaeb\.cat$/.test(a.email));
+      const dePersonal = totes.filter((a) => personal.has(a.email));
+      const nets = totes.filter((a) => /^[^@\s]+@itaeb\.cat$/.test(a.email) && !personal.has(a.email));
+      if (!nets.length) return notifica("No s'han trobat files vàlides amb columnes 'nom' i 'email' (@itaeb.cat).");
+      const saltats = [deFora.length ? `${deFora.length} amb correu que no és @itaeb.cat` : "", dePersonal.length ? `${dePersonal.length} que són del personal del centre` : ""].filter(Boolean).join(" i ");
+      // La llista de pantalla s'actualitza sense perdre qui no era al fitxer
+      const perEmail = new Map(alumnes.map((a) => [a.email, a]));
+      nets.forEach((a) => perEmail.set(a.email, a));
+      setAlumnes([...perEmail.values()].sort((a, b) => a.nom.localeCompare(b.nom, "ca")));
+      if (DEMO) return notifica(`Alumnat importat: ${nets.length} registres.${saltats ? ` Saltats: ${saltats}.` : ""}`);
       notifica(`Desant ${nets.length} registres…`);
       db.desaUsuaris(nets, "alumne")
-        .then(() => notifica(`Alumnat desat: ${nets.length} registres.`))
-        .catch((e) => notifica("Error desant: " + e.message));
+        .then(() => notifica(`Alumnat desat: ${nets.length} registres.${saltats ? ` Saltats: ${saltats}.` : ""}`))
+        .catch((e) => notifica("No s'ha desat l'alumnat: " + e.message));
     };
     if (file.name.toLowerCase().endsWith(".csv")) Papa.parse(file, { header: true, skipEmptyLines: true, complete: (res) => fin(res.data) });
     else { const rd = new FileReader(); rd.onload = (ev) => { const wb = XLSX.read(ev.target.result, { type: "array" }); fin(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]])); }; rd.readAsArrayBuffer(file); }
@@ -2565,103 +2771,147 @@ function EditEspais({ espais, setEspais, notifica }) {
   const [nou, setNou] = useState({ nom: "", equipament: "", foraHorari: false });
   const afegir = () => {
     const nom = nou.nom.trim(); if (!nom) return notifica("Cal un nom d'espai.");
-    if (espais.some((e) => e.nom === nom)) return notifica("Ja existeix aquest espai.");
-    if (nou.foraHorari && !PROTOCOLS[nom]) notifica("Espai afegit. Recorda definir-ne les franges de protocol.");
+    if (espais.some((e) => e.nom.toLowerCase() === nom.toLowerCase())) return notifica("Ja existeix aquest espai.");
     const nouEspai = { nom, equipament: nou.equipament.trim(), foraHorari: nou.foraHorari };
     setEspais([...espais, nouEspai]);
     setNou({ nom: "", equipament: "", foraHorari: false });
-    if (!DEMO) db.desaEspais([nouEspai]).catch((e) => notifica("Error desant: " + e.message));
+    notifica(nou.foraHorari ? "Espai afegit. Recorda definir-ne les franges de protocol i el responsable a Supabase." : "Espai afegit.");
+    if (!DEMO) db.desaEspais([nouEspai]).catch((e) => { setEspais((es) => es.filter((x) => x.nom !== nom)); notifica("No s'ha afegit: " + e.message); });
   };
-  const upd = (i, patch) => {
-    const nou = { ...espais[i], ...patch };
-    setEspais(espais.map((e, j) => (j === i ? nou : e)));
-    if (!DEMO && ("reservable" in patch || "foraHorari" in patch)) db.desaEspais([nou]).catch((err) => notifica("Error desant: " + err.message));
+  // Tots els canvis es desen. El nom d'un espai existent no es pot canviar
+  // des d'aquí: n'hi pengen l'horari, els protocols i les reserves.
+  const upd = (nom, patch) => {
+    const abans = espais;
+    const nou = { ...espais.find((e) => e.nom === nom), ...patch };
+    setEspais(espais.map((e) => (e.nom === nom ? nou : e)));
+    if (!DEMO) db.desaEspais([nou]).catch((err) => { setEspais(abans); notifica("No s'ha desat: " + err.message); });
   };
-  const treu = (i) => { const e0 = espais[i]; setEspais(espais.filter((_, j) => j !== i)); notifica("Espai eliminat."); if (!DEMO) db.esborraEspai(e0.nom).catch((e) => notifica("Error desant: " + e.message)); };
+  const [perEsborrar, setPerEsborrar] = useState(null);
+  const treu = (nom) => {
+    const abans = espais;
+    setEspais(espais.filter((e) => e.nom !== nom)); setPerEsborrar(null); notifica("Espai eliminat.");
+    if (!DEMO) db.esborraEspai(nom).catch((e) => { setEspais(abans); notifica("No s'ha esborrat: " + e.message); });
+  };
   return (
     <div className="editlist">
       <div className="cat-t">Espais ({espais.length})</div>
-      <p className="nota">Desmarca "Reservable" per treure un espai de la llista de reserva sense esborrar-lo (conserva el seu horari). Marca "Fora h." només per a les aules amb protocol de reserva d'alumnat.</p>
+      <p className="nota">Desmarca "Reservable" per treure un espai de la llista de reserva sense esborrar-lo (conserva el seu horari). Marca "Fora h." només per a les aules amb protocol de reserva d'alumnat. L'equipament es desa quan en surts.</p>
       <div className="addrow" style={{ marginBottom: 10 }}>
-        <input placeholder="Nom de l'espai…" value={nou.nom} onChange={(e) => setNou({ ...nou, nom: e.target.value })} style={{ flex: 1, minWidth: 160 }} />
-        <input placeholder="Equipament…" value={nou.equipament} onChange={(e) => setNou({ ...nou, equipament: e.target.value })} style={{ flex: 1.4, minWidth: 180 }} />
+        <input aria-label="Nom de l'espai nou" placeholder="Nom de l'espai…" value={nou.nom} onChange={(e) => setNou({ ...nou, nom: e.target.value })} style={{ flex: 1, minWidth: 160 }} />
+        <input aria-label="Equipament de l'espai nou" placeholder="Equipament…" value={nou.equipament} onChange={(e) => setNou({ ...nou, equipament: e.target.value })} style={{ flex: 1.4, minWidth: 180 }} />
         <label className="check" style={{ margin: 0 }}><input type="checkbox" checked={nou.foraHorari} onChange={(e) => setNou({ ...nou, foraHorari: e.target.checked })} /> Fora d'horari</label>
         <button className="btn prim sm" onClick={afegir}>Afegeix</button>
       </div>
       <div className="mlist">
-        {espais.map((e, i) => (
-          <div key={i} className="erow">
-            <input className="cell" value={e.nom} onChange={(ev) => upd(i, { nom: ev.target.value })} />
-            <input className="cell eq" value={e.equipament} onChange={(ev) => upd(i, { equipament: ev.target.value })} />
-            <label className="check mini" title="Apareix a la llista de reserva d'espais"><input type="checkbox" checked={e.reservable !== false} onChange={(ev) => upd(i, { reservable: ev.target.checked })} /> Reservable</label>
-            <label className="check mini" title="Reservable fora d'horari"><input type="checkbox" checked={!!e.foraHorari} onChange={(ev) => upd(i, { foraHorari: ev.target.checked })} /> Fora h.</label>
-            <button className="x" onClick={() => treu(i)}>✕</button>
+        {espais.map((e) => (
+          <div key={e.nom} className="erow">
+            <span className="cell nomfix" title="El nom no es pot canviar: en depenen l'horari i les reserves">{e.nom}</span>
+            <CellaEditable className="cell eq" valor={e.equipament} placeholder="Equipament…" onDesa={(v) => upd(e.nom, { equipament: v })} />
+            <label className="check mini" title="Apareix a la llista de reserva d'espais"><input type="checkbox" checked={e.reservable !== false} onChange={(ev) => upd(e.nom, { reservable: ev.target.checked })} /> Reservable</label>
+            <label className="check mini" title="Reservable fora d'horari"><input type="checkbox" checked={!!e.foraHorari} onChange={(ev) => upd(e.nom, { foraHorari: ev.target.checked })} /> Fora h.</label>
+            <button className="x" aria-label={`Esborra ${e.nom}`} onClick={() => setPerEsborrar(e.nom)}>✕</button>
           </div>
         ))}
       </div>
+      {perEsborrar && <Confirma titol="Esborrar espai" boto="Esborra l'espai"
+        text={<>Segur que vols esborrar <b>{perEsborrar}</b>? També s'esborraran <b>el seu horari lectiu i les franges de protocol</b>, i no es pot desfer. Si només vols que no es pugui reservar, desmarca «Reservable».</>}
+        onNo={() => setPerEsborrar(null)} onSi={() => treu(perEsborrar)} />}
     </div>
   );
 }
 
+// Abans, afegir, canviar o treure professorat i assignatures només canviava
+// la pantalla: no es desava mai i en tornar a entrar tot tornava a ser com abans.
 function EditProfes({ profes, setProfes, notifica, rol }) {
   const [nou, setNou] = useState("");
+  const [correu, setCorreu] = useState("");
+  const [perTreure, setPerTreure] = useState(null);
   const admin = rol === "Administrador";
+  const previst = correu.trim() || correuDe(nou);
   const afegir = () => {
-    const v = nou.trim(); if (!v) return;
-    if (profes.some((p) => p.nom === v)) return notifica("Ja existeix a la llista.");
-    setProfes([...profes, { nom: v, email: correuDe(v) }]); setNou("");
+    const nom = nou.trim(); if (!nom) return;
+    const email = previst.toLowerCase();
+    if (!/^[^@\s]+@itaeb\.cat$/.test(email)) return notifica("El correu ha de ser del centre (@itaeb.cat).");
+    if (profes.some((p) => p.email === email)) return notifica("Aquest correu ja és a la llista.");
+    const p = { nom, email };
+    setProfes([...profes, p].sort((a, b) => a.nom.localeCompare(b.nom, "ca"))); setNou(""); setCorreu("");
+    if (DEMO) return notifica("Professor/a afegit.");
+    db.afegeixProfessor(p).then(() => notifica(`${nom} afegit/da. Ja pot entrar amb ${email}.`))
+      .catch((e) => { setProfes((ps) => ps.filter((x) => x.email !== email)); notifica("No s'ha afegit: " + e.message); });
   };
-  const canviaNom = (i, v) => setProfes(profes.map((p, j) => (j === i ? { ...p, nom: v, email: p.emailManual ? p.email : correuDe(v) } : p)));
-  const canviaEmail = (i, v) => setProfes(profes.map((p, j) => (j === i ? { ...p, email: v, emailManual: true } : p)));
-  const regenera = (i) => setProfes(profes.map((p, j) => (j === i ? { ...p, email: correuDe(p.nom), emailManual: false } : p)));
-  const treu = (i) => setProfes(profes.filter((_, j) => j !== i));
+  const treu = (p) => {
+    setPerTreure(null);
+    setProfes(profes.filter((x) => x.email !== p.email));
+    if (DEMO) return notifica("Professor/a tret de la llista.");
+    db.treuProfessor(p.email).then(() => notifica(`${p.nom} ja no surt al professorat.`))
+      .catch((e) => { setProfes((ps) => [...ps, p]); notifica("No s'ha pogut treure: " + e.message); });
+  };
   return (
     <div className="editlist">
       <div className="cat-t">Professorat ({profes.length})</div>
-      <p className="nota">El correu es genera automàticament a partir del nom (inicial + cognom @itaeb.cat){admin ? " i el pots editar" : ""}. En connectar la base de dades, aquest correu serà el d'accés amb el compte del centre.</p>
+      <p className="nota">El correu es proposa a partir del nom (inicial + primer cognom @itaeb.cat){admin ? "; si no és aquest, escriu-lo" : ""}. Per corregir un nom, treu-lo i torna'l a afegir.</p>
       <div className="addrow" style={{ marginBottom: 10 }}>
-        <input placeholder="Nom i cognom…" value={nou} onChange={(e) => setNou(e.target.value)} onKeyDown={(e) => e.key === "Enter" && afegir()} style={{ flex: 1 }} />
+        <input aria-label="Nom i cognom del professor/a" placeholder="Nom i cognom…" value={nou} onChange={(e) => setNou(e.target.value)} onKeyDown={(e) => e.key === "Enter" && afegir()} style={{ flex: 1 }} />
+        {admin && <input aria-label="Correu (opcional)" placeholder={correuDe(nou) || "correu@itaeb.cat"} value={correu} onChange={(e) => setCorreu(e.target.value)} style={{ flex: 1 }} />}
         <button className="btn prim sm" onClick={afegir}>Afegeix</button>
       </div>
-      {nou.trim() && <p className="nota" style={{ marginTop: -4 }}>Correu previst: <b>{correuDe(nou)}</b></p>}
+      {nou.trim() && <p className="nota" style={{ marginTop: -4 }}>Correu: <b>{previst}</b></p>}
       <div className="mlist">
-        {profes.map((p, i) => (
-          <div key={i} className="prow">
-            <input className="cell" value={p.nom} onChange={(e) => canviaNom(i, e.target.value)} />
-            <input className="cell mail" value={p.email} disabled={!admin} onChange={(e) => canviaEmail(i, e.target.value)} />
-            {admin && p.emailManual && <button className="qbtn" title="Torna al correu automàtic" onClick={() => regenera(i)}>↺</button>}
-            <button className="x" onClick={() => treu(i)}>✕</button>
+        {profes.map((p) => (
+          <div key={p.email} className="prow">
+            <span className="cell nomfix">{p.nom}</span>
+            <span className="cell mail nomfix">{p.email}</span>
+            <button className="x" aria-label={`Treu ${p.nom}`} onClick={() => setPerTreure(p)}>✕</button>
           </div>
         ))}
       </div>
+      {perTreure && <Confirma titol="Treure professor/a" boto="Treu-lo/la"
+        text={<><b>{perTreure.nom}</b> deixarà de sortir al professorat i ja no podrà validar reserves. Les seves reserves es conserven. Es pot tornar a afegir més endavant.</>}
+        onNo={() => setPerTreure(null)} onSi={() => treu(perTreure)} />}
     </div>
   );
 }
 
-function EditList({ titol, items, setItems, placeholder, notifica }) {
+function EditAssignatures({ items, setItems, notifica }) {
   const [nou, setNou] = useState("");
+  const [filtre, setFiltre] = useState("");
+  const [perTreure, setPerTreure] = useState(null);
   const afegir = () => {
     const v = nou.trim(); if (!v) return;
-    if (items.includes(v)) return notifica("Ja existeix a la llista.");
-    setItems([...items, v]); setNou("");
+    if (items.some((x) => x.toLowerCase() === v.toLowerCase())) return notifica("Ja existeix a la llista.");
+    setItems([...items, v].sort((a, b) => a.localeCompare(b, "ca"))); setNou("");
+    if (DEMO) return notifica("Assignatura afegida.");
+    db.afegeixAssignatura(v).then(() => notifica("Assignatura afegida. El professorat que la fa s'assigna a Supabase (taula assignatures)."))
+      .catch((e) => { setItems((xs) => xs.filter((x) => x !== v)); notifica("No s'ha afegit: " + e.message); });
   };
-  const canvia = (i, v) => setItems(items.map((x, j) => (j === i ? v : x)));
-  const treu = (i) => setItems(items.filter((_, j) => j !== i));
+  const treu = (v) => {
+    setPerTreure(null);
+    setItems(items.filter((x) => x !== v));
+    if (DEMO) return notifica("Assignatura treta.");
+    db.esborraAssignatura(v).then(() => notifica("Assignatura treta."))
+      .catch((e) => { setItems((xs) => [...xs, v].sort((a, b) => a.localeCompare(b, "ca"))); notifica("No s'ha pogut treure: " + e.message); });
+  };
+  const q = senseAccents(filtre.trim().toLowerCase());
+  const visibles = q ? items.filter((x) => senseAccents(x.toLowerCase()).includes(q)) : items;
   return (
     <div className="editlist">
-      <div className="cat-t">{titol} ({items.length})</div>
+      <div className="cat-t">Assignatures ({items.length})</div>
       <div className="addrow" style={{ marginBottom: 10 }}>
-        <input placeholder={placeholder} value={nou} onChange={(e) => setNou(e.target.value)} onKeyDown={(e) => e.key === "Enter" && afegir()} style={{ flex: 1 }} />
+        <input aria-label="Nom de l'assignatura nova" placeholder="Nom de l'assignatura · grup" value={nou} onChange={(e) => setNou(e.target.value)} onKeyDown={(e) => e.key === "Enter" && afegir()} style={{ flex: 1 }} />
         <button className="btn prim sm" onClick={afegir}>Afegeix</button>
       </div>
-      <div className="mlist">
-        {items.map((it, i) => (
-          <div key={i} className="elrow">
-            <input className="cell" value={it} onChange={(e) => canvia(i, e.target.value)} />
-            <button className="x" onClick={() => treu(i)}>✕</button>
+      <input className="cercabox" aria-label="Cerca assignatures" placeholder="Cerca…" value={filtre} onChange={(e) => setFiltre(e.target.value)} style={{ width: "100%", marginBottom: 8 }} />
+      <div className="mlist" style={{ maxHeight: "50vh", overflow: "auto" }}>
+        {visibles.map((it) => (
+          <div key={it} className="elrow">
+            <span className="cell nomfix" style={{ flex: 1 }}>{it}</span>
+            <button className="x" aria-label={`Treu ${it}`} onClick={() => setPerTreure(it)}>✕</button>
           </div>
         ))}
       </div>
+      {perTreure && <Confirma titol="Treure assignatura" boto="Treu-la"
+        text={<>Segur que vols treure <b>{perTreure}</b>? També es perd quin professorat la fa, i les sol·licituds noves d'aquesta assignatura ja no avisaran ningú per correu. Les reserves fetes es conserven.</>}
+        onNo={() => setPerTreure(null)} onSi={() => treu(perTreure)} />}
     </div>
   );
 }
@@ -2673,14 +2923,17 @@ function FilaReserva({ r, inline }) {
   return (
     <div className={"fila" + (inline ? " inline" : "")}>
       <span className="fila-dot" style={{ background: r.tipus === "material" ? BRAND.blau : BRAND.groc }} />
-      <div className="fila-main"><div className="fila-nom">{r.refNom}{r.quantitat ? ` ×${r.quantitat}` : ""}</div><div className="fila-meta">{r.sol} · {r.data}{(r.dataFi && r.dataFi !== r.data) ? ` → ${r.dataFi}` : ""} · {r.ini}–{r.fi}{r.assignatura ? ` · ${r.assignatura}` : ""}{r.motiu ? ` · ${r.motiu}` : ""}</div></div>
-      {!inline && <Estat estat={estatVis(r.estat)} label={r.estat} />}
+      <div className="fila-main"><div className="fila-nom">{r.refNom}{r.quantitat ? ` ×${r.quantitat}` : ""}</div><div className="fila-meta">{r.sol} · {rangDates(r)}{r.assignatura ? ` · ${r.assignatura}` : ""}{r.motiu ? ` · ${r.motiu}` : ""}</div></div>
+      {!inline && <Estat estat={estatVis(r.estat)} />}
     </div>
   );
 }
 function Estat({ estat, label }) {
-  const map = { Disponible: BRAND.blau, Confirmada: BRAND.blau, Retornada: "#1f9d55", "En préstec": "#7a5cc4", Prestat: BRAND.vermell, Trencat: BRAND.vermell, Desaparegut: BRAND.vermell, "Reparació": BRAND.negre, Perdut: "#8a6d3b", Pendent: BRAND.groc, Rebutjada: BRAND.vermell, "Anul·lada": "#9aa0a6" };
-  return <span className="estat" style={{ color: map[estat] || BRAND.negre, borderColor: map[estat] || BRAND.negre }}>{label || estat}</span>;
+  // [vora, text]: la vora fa servir el color de marca; el text, una versió
+  // prou fosca per llegir-se bé sobre blanc
+  const map = { Disponible: [BRAND.blau, TEXT.blau], Confirmada: [BRAND.blau, TEXT.blau], Retornada: ["#1f9d55", "#17783f"], "En préstec": [LILA, TEXT.lila], Prestat: [BRAND.vermell, "#b0000d"], Trencat: [BRAND.vermell, "#b0000d"], Desaparegut: [BRAND.vermell, "#b0000d"], "Reparació": [BRAND.negre, BRAND.negre], Perdut: ["#8a6d3b", "#6e5530"], Pendent: [BRAND.groc, TEXT.groc], Rebutjada: [BRAND.vermell, "#b0000d"], "Anul·lada": ["#9aa0a6", TEXT.gris] };
+  const [vora, text] = map[estat] || [BRAND.negre, BRAND.negre];
+  return <span className="estat" style={{ color: text, borderColor: vora }}>{label || estat}</span>;
 }
 function AssigSelect({ assignatures, value, onChange }) {
   // Cercador amb suggeriments: escrius i va filtrant entre les 135 assignatures
@@ -2804,8 +3057,54 @@ function ProfPicker({ profes, sel, setSel, max = 3, label }) {
 
 function Camp({ l, children }) { return <label className="camp"><span>{l}</span>{children}</label>; }
 function Buit({ children }) { return <div className="buit">{children}</div>; }
+let _modalId = 0;
 function Modal({ titol, children, onClose }) {
-  return <div className="overlay" onClick={onClose}><div className="modal" onClick={(e) => e.stopPropagation()}><div className="modal-h"><h3>{titol}</h3><button className="x" onClick={onClose}>✕</button></div>{children}</div></div>;
+  // Esc tanca la finestra, i els lectors de pantalla la reconeixen com a diàleg
+  const id = useMemo(() => "modal-t-" + ++_modalId, []);
+  const ref = useRef(null);
+  // onClose canvia a cada render; amb la referència, el teclat s'enganxa una
+  // sola vegada i no es roba el focus del camp on s'està escrivint
+  const tancaRef = useRef(onClose); tancaRef.current = onClose;
+  useEffect(() => {
+    const tecla = (e) => { if (e.key === "Escape" && tancaRef.current) tancaRef.current(); };
+    document.addEventListener("keydown", tecla);
+    const abans = document.activeElement;
+    if (ref.current && !ref.current.contains(document.activeElement)) ref.current.focus();
+    return () => { document.removeEventListener("keydown", tecla); if (abans && abans.focus && document.contains(abans)) abans.focus(); };
+  }, []);
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1} ref={ref} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-h"><h3 id={id}>{titol}</h3><button className="x" onClick={onClose} aria-label="Tanca">✕</button></div>
+        {children}
+      </div>
+    </div>
+  );
+}
+// Finestra de confirmació per a les accions que no es poden desfer
+function Confirma({ titol, text, boto = "Esborra", onSi, onNo }) {
+  return (
+    <Modal titol={titol} onClose={onNo}>
+      <p className="modal-note" style={{ background: "#fdecec", marginTop: 4 }}>{text}</p>
+      <div className="modal-act"><button className="btn ghost" onClick={onNo}>Cancel·la</button><button className="btn danger" onClick={onSi}>{boto}</button></div>
+    </Modal>
+  );
+}
+// Cel·la editable que desa quan se'n surt (o amb Retorn), no a cada tecla:
+// abans cada lletra era una escriptura a la base de dades, i podien arribar
+// desordenades i deixar el nom a mitges.
+function CellaEditable({ valor, onDesa, tipus = "text", className = "cell", placeholder, style, valida }) {
+  const [v, setV] = useState(valor ?? "");
+  useEffect(() => { setV(valor ?? ""); }, [valor]);
+  const desa = () => {
+    const nou = tipus === "number" ? (v === "" ? NaN : Number(v)) : String(v).trim();
+    const err = valida ? valida(nou) : null;
+    if (err) { setV(valor ?? ""); onDesa(null, err); return; }
+    if (nou !== valor && !(tipus === "text" && nou === String(valor ?? "").trim())) onDesa(nou);
+  };
+  return <input className={className} type={tipus} value={v} placeholder={placeholder} style={style}
+    onChange={(e) => setV(e.target.value)} onBlur={desa}
+    onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setV(valor ?? ""); } }} />;
 }
 function baixa(nom, blob) { const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = nom; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
 function LogoITAEB({ size = 120, ambText = true }) {
@@ -2847,7 +3146,7 @@ const css = `
 .top { display:flex; justify-content:space-between; align-items:center; padding:14px 22px; border-bottom:1px solid #ececec; position:sticky; top:0; background:#fff; z-index:6; }
 .brand { display:flex; align-items:center; gap:12px; }
 .brand-t { font-weight:800; font-size:18px; letter-spacing:-.3px; }
-.brand-s { font-size:12px; color:#8a8a8a; }
+.brand-s { font-size:12px; color:#6b6b6b; }
 .whoami { display:flex; align-items:center; gap:10px; }
 .who-name { font-size:13px; color:#555; }
 .whoami select, .addrow select { padding:7px 10px; border:1px solid #ddd; border-radius:8px; font-size:13px; background:#fff; }
@@ -2860,7 +3159,7 @@ const css = `
 .hero h1 { margin:0 0 4px; font-size:22px; letter-spacing:-.5px; }
 .hero p { margin:0; color:#666; font-size:14px; }
 .h2 { font-size:15px; margin:6px 0 12px; font-weight:700; }
-.nota { font-size:12.5px; color:#888; margin:0 0 12px; }
+.nota { font-size:12.5px; color:#6b6b6b; margin:0 0 12px; }
 .nota.err { color:${BRAND.vermell}; }
 .legend { display:flex; gap:16px; margin:0 0 10px; font-size:12px; color:#666; flex-wrap:wrap; }
 .legend span { display:flex; align-items:center; gap:6px; }
@@ -2880,13 +3179,13 @@ const css = `
 .gridwrap.compact .week th .thf { font-size:8.5px; }
 .gridwrap.compact .lliure { display:none; }
 .week { border-collapse:collapse; table-layout:fixed; font-size:12px; }
-.week th { background:#fafafa; padding:8px 6px; border-bottom:2px solid #eee; font-size:11px; color:#777; text-align:center; }
+.week th { background:#fafafa; padding:8px 6px; border-bottom:2px solid #eee; font-size:11px; color:#6b6b6b; text-align:center; }
 .week th:not(.hcol) { width:150px; }
-.week th.hcol, .week td.hcol { width:78px; text-align:left; white-space:nowrap; color:#999; font-variant-numeric:tabular-nums; }
+.week th.hcol, .week td.hcol { width:78px; text-align:left; white-space:nowrap; color:#6b6b6b; font-variant-numeric:tabular-nums; }
 .week td { border-bottom:1px solid #f2f2f2; border-left:1px solid #f4f4f4; padding:4px; vertical-align:top; height:34px; }
-.week td.hcol .fdash { color:#c7c7c7; }
+.week td.hcol .fdash { color:#6b6b6b; }
 .week tr.pati td, .week tr.migdia td { background:#fbfbfb; }
-.week td.brk { color:#c0c0c0; text-align:center; font-size:10.5px; }
+.week td.brk { color:#6b6b6b; text-align:center; font-size:10.5px; }
 .week td.reservable { background:#fffdf3; }
 .week td.clik { cursor:pointer; }
 .week td.clik:hover { box-shadow:inset 0 0 0 2px ${BRAND.blau}55; background:#eef7fd; }
@@ -2896,7 +3195,7 @@ const css = `
 .lliure { font-size:10px; color:#cfcfcf; }
 .week td.reservable .lliure { color:#c9a63a; }
 .catblock { margin-top:18px; }
-.cat-t { font-size:12px; font-weight:700; color:#999; margin-bottom:8px; padding-bottom:4px; border-bottom:1px solid #f0f0f0; }
+.cat-t { font-size:12px; font-weight:700; color:#6b6b6b; margin-bottom:8px; padding-bottom:4px; border-bottom:1px solid #f0f0f0; }
 .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:12px; }
 .card { text-align:left; border:1px solid #e8e8e8; border-radius:11px; padding:13px; background:#fff; cursor:pointer; transition:border-color .12s, box-shadow .12s; }
 .card:hover { border-color:${BRAND.blau}; box-shadow:0 2px 10px rgba(0,0,0,.05); }
@@ -2904,19 +3203,19 @@ const css = `
 .avis-pendents:hover { background:#fff5db; }
 .avis-num { flex:none; width:30px; height:30px; border-radius:50%; background:${BRAND.groc}; color:#fff; font-weight:800; display:flex; align-items:center; justify-content:center; }
 .avis-pendents > span:nth-child(2) { flex:1; display:flex; flex-direction:column; gap:2px; }
-.avis-det { font-size:12px; color:#8a7a4a; }
-.avis-anar { flex:none; font-size:12.5px; font-weight:700; color:${BRAND.blau}; }
+.avis-det { font-size:12px; color:#6b6b6b; }
+.avis-anar { flex:none; font-size:12.5px; font-weight:700; color:${TEXT.blau}; }
 .pchip.personal { background:#eef6ff; border-color:${BRAND.blau}; color:#0b4f7a; }
 .psugg button.opcio-personal { background:#f4faff; font-weight:600; }
 .enllac { border:none; background:none; padding:0; font:inherit; color:${BRAND.blau}; font-weight:700; text-decoration:underline; cursor:pointer; }
 .card-off { cursor:default; background:#fbfbfb; border-style:dashed; opacity:.7; }
 .card-off:hover { border-color:#e8e8e8; box-shadow:none; }
 .card-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:7px; }
-.codi { font-family:ui-monospace, monospace; font-size:11px; color:#999; letter-spacing:.5px; }
+.codi { font-family:ui-monospace, monospace; font-size:11px; color:#6b6b6b; letter-spacing:.5px; }
 .card-nom { font-weight:700; font-size:14px; line-height:1.25; }
-.card-meta { font-size:11.5px; color:#888; margin-top:4px; }
+.card-meta { font-size:11.5px; color:#6b6b6b; margin-top:4px; }
 .stock { font-size:12px; color:#555; margin-top:8px; }
-.badge { color:#fff; font-size:10px; font-weight:700; padding:2px 7px; border-radius:20px; }
+.badge { color:${BRAND.negre}; font-size:10px; font-weight:700; padding:2px 7px; border-radius:20px; }
 .estat { font-size:10.5px; font-weight:700; padding:2px 8px; border:1px solid; border-radius:20px; text-transform:capitalize; white-space:nowrap; }
 .mlist { border:1px solid #eee; border-radius:11px; overflow:hidden; }
 .catbar { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:10px 0; flex-wrap:wrap; }
@@ -2926,20 +3225,20 @@ const css = `
 .acchead { width:100%; display:flex; align-items:center; gap:12px; padding:13px 15px; border:0; background:#fff; cursor:pointer; text-align:left; }
 .acchead:hover { background:#f6fbfe; }
 .accitem.on .acchead { background:${BRAND.blau}0d; border-bottom:1px solid #f0f0f0; }
-.accfletxa { color:#bbb; font-size:19px; line-height:1; transition:transform .15s; flex:none; }
+.accfletxa { color:#6b6b6b; font-size:19px; line-height:1; transition:transform .15s; flex:none; }
 .accfletxa.on { transform:rotate(90deg); color:${BRAND.blau}; }
 .accnom { flex:1; font-weight:700; font-size:14px; }
-.acccount { font-size:11.5px; color:#999; white-space:nowrap; }
-.acclliures { font-size:12px; color:#777; white-space:nowrap; min-width:74px; text-align:right; }
+.acccount { font-size:11.5px; color:#6b6b6b; white-space:nowrap; }
+.acclliures { font-size:12px; color:#6b6b6b; white-space:nowrap; min-width:74px; text-align:right; }
 .accbody { border:0; border-radius:0; }
 .mrow { width:100%; display:flex; align-items:center; gap:12px; padding:10px 14px; border:0; border-bottom:1px solid #f4f4f4; background:#fff; cursor:pointer; text-align:left; }
 .mrow:last-child { border-bottom:0; }
 .mrow:hover { background:#f6fbfe; }
 .mrow.rep { opacity:.5; cursor:not-allowed; }
-.mcodi { font-family:ui-monospace,monospace; font-size:11px; color:#999; width:118px; flex:none; }
+.mcodi { font-family:ui-monospace,monospace; font-size:11px; color:#6b6b6b; width:118px; flex:none; }
 .mnom { flex:1; font-weight:600; font-size:13.5px; min-width:0; }
-.mmeta { font-weight:400; color:#999; font-size:12px; }
-.mstock { font-size:12px; color:#777; width:52px; text-align:right; flex:none; }
+.mmeta { font-weight:400; color:#6b6b6b; font-size:12px; }
+.mstock { font-size:12px; color:#6b6b6b; width:52px; text-align:right; flex:none; }
 .espais-layout { display:flex; gap:18px; align-items:flex-start; }
 .espais-side { width:224px; flex:none; border:1px solid #eee; border-radius:11px; overflow:auto; position:sticky; top:112px; max-height:calc(100vh - 130px); }
 .espai-row { width:100%; display:flex; justify-content:space-between; align-items:center; gap:8px; padding:11px 13px; border:0; border-bottom:1px solid #f4f4f4; background:#fff; cursor:pointer; text-align:left; }
@@ -2954,23 +3253,23 @@ const css = `
 .fila-dot { width:9px; height:9px; border-radius:50%; flex:none; }
 .fila-main { flex:1; }
 .fila-nom { font-weight:600; font-size:14px; }
-.fila-meta { font-size:12px; color:#888; margin-top:2px; }
+.fila-meta { font-size:12px; color:#6b6b6b; margin-top:2px; }
 .sol { display:flex; align-items:center; gap:16px; border:1px solid #eee; border-left:4px solid ${BRAND.groc}; border-radius:10px; padding:12px 14px; }
-.sol-info { flex:1; } .sol-sub { font-size:12px; color:#888; margin-top:5px; } .sol-act { display:flex; gap:8px; }
+.sol-info { flex:1; } .sol-sub { font-size:12px; color:#6b6b6b; margin-top:5px; } .sol-act { display:flex; gap:8px; }
 .lot { border:1px solid #eee; border-left:4px solid ${BRAND.groc}; border-radius:10px; overflow:hidden; }
 .lot.prestec { border-left-color:#7a5cc4; }
-.btn.ok { background:#1f9d55; color:#fff; }
-.profpick .pmax { color:#aaa; font-weight:400; }
+.btn.ok { background:#17783f; color:#fff; }
+.profpick .pmax { color:#6b6b6b; font-weight:400; }
 .chips { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
 .pchip { display:inline-flex; align-items:center; gap:6px; background:${BRAND.blau}14; color:${BRAND.negre}; border:1px solid ${BRAND.blau}55; border-radius:20px; padding:3px 8px; font-size:12px; }
-.pchip button { border:0; background:none; color:#888; cursor:pointer; font-size:11px; padding:0; }
+.pchip button { border:0; background:none; color:#6b6b6b; cursor:pointer; font-size:11px; padding:0; }
 .pwrap { position:relative; }
 .psugg { position:absolute; z-index:30; left:0; right:0; top:100%; margin-top:4px; background:#fff; border:1px solid #e2e2e2; border-radius:9px; box-shadow:0 8px 24px rgba(0,0,0,.12); max-height:190px; overflow:auto; }
 .psugg button { display:block; width:100%; text-align:left; border:0; background:none; padding:8px 11px; font-size:13px; cursor:pointer; }
 .psugg button:hover, .psugg button.on { background:#f4faff; }
-.psugg button:disabled { color:#aaa; cursor:default; background:none; }
-.sugmail { color:#999; font-style:normal; font-size:11.5px; }
-.pchip.alum em { font-style:normal; color:#888; font-size:11px; margin-left:2px; }
+.psugg button:disabled { color:#6b6b6b; cursor:default; background:none; }
+.sugmail { color:#6b6b6b; font-style:normal; font-size:11.5px; }
+.pchip.alum em { font-style:normal; color:#6b6b6b; font-size:11px; margin-left:2px; }
 .rep-row { display:flex; align-items:center; gap:16px; border:1px solid #eee; border-left:4px solid ${BRAND.negre}; border-radius:10px; padding:12px 14px; flex-wrap:wrap; }
 .rep-row.perdut { border-left-color:#8a6d3b; }
 .rep-main { flex:1; min-width:220px; }
@@ -2984,15 +3283,15 @@ const css = `
 .btn.danger.sm:disabled { background:#e6c9c9; cursor:not-allowed; }
 .lot-h { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:11px 14px; background:#fbfbfb; border-bottom:1px solid #f0f0f0; flex-wrap:wrap; }
 .lot-t { font-size:13px; font-weight:600; }
-.lot-n { color:#999; font-weight:400; font-size:12px; margin-left:8px; }
+.lot-n { color:#6b6b6b; font-weight:400; font-size:12px; margin-left:8px; }
 .lot-item { display:flex; align-items:center; gap:10px; padding:9px 14px; border-bottom:1px solid #f5f5f5; }
 .lot-item:last-child { border-bottom:0; }
 .lot-dot { width:8px; height:8px; border-radius:50%; flex:none; }
 .lot-nom { flex:1; font-size:13px; font-weight:600; }
-.buit { padding:22px; text-align:center; color:#999; border:1px dashed #ddd; border-radius:10px; font-size:13px; }
+.buit { padding:22px; text-align:center; color:#6b6b6b; border:1px dashed #ddd; border-radius:10px; font-size:13px; }
 .tblwrap { overflow-x:auto; }
 .tbl { width:100%; border-collapse:collapse; font-size:13px; }
-.tbl th { text-align:left; padding:9px 10px; border-bottom:2px solid #eee; color:#999; font-size:11px; font-weight:700; white-space:nowrap; }
+.tbl th { text-align:left; padding:9px 10px; border-bottom:2px solid #eee; color:#6b6b6b; font-size:11px; font-weight:700; white-space:nowrap; }
 .tbl td { padding:6px 8px; border-bottom:1px solid #f2f2f2; }
 .tbl select.cell, .tbl input.cell { padding:5px 7px; border:1px solid #e3e3e3; border-radius:6px; font-size:12.5px; width:100%; min-width:80px; }
 .trclic { cursor:pointer; } .trclic:hover { background:#f6fbfe; }
@@ -3011,12 +3310,12 @@ const css = `
 .prow:last-child { border-bottom:0; }
 .prow .cell { flex:1; padding:6px 8px; border:1px solid #e6e6e6; border-radius:6px; font-size:12.5px; min-width:0; }
 .prow .cell.mail { flex:1.2; font-family:ui-monospace,monospace; font-size:11.5px; color:#555; }
-.prow .cell:disabled { background:#f7f7f7; color:#888; }
+.prow .cell:disabled { background:#f7f7f7; color:#6b6b6b; }
 .erow { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid #f4f4f4; }
 .erow:last-child { border-bottom:0; }
 .erow .cell { flex:1; padding:6px 8px; border:1px solid #e6e6e6; border-radius:6px; font-size:12.5px; min-width:0; }
 .erow .cell.eq { flex:1.6; color:#666; }
-.check.mini { font-size:11.5px; color:#888; gap:5px; white-space:nowrap; margin:0; }
+.check.mini { font-size:11.5px; color:#6b6b6b; gap:5px; white-space:nowrap; margin:0; }
 .cartcols { display:grid; grid-template-columns:1fr 330px; gap:22px; align-items:start; }
 .cart { border:1px solid #eee; border-radius:12px; padding:14px; position:sticky; top:112px; max-height:calc(100vh - 130px); overflow-y:auto; overscroll-behavior:contain; }
 .cart::-webkit-scrollbar { width:8px; }
@@ -3025,7 +3324,7 @@ const css = `
 .cart-h { font-weight:800; font-size:14px; margin-bottom:10px; }
 .periode { border:1px solid ${BRAND.blau}44; background:${BRAND.blau}0a; border-radius:11px; padding:11px 14px; margin:12px 0 4px; }
 .per-t { font-size:12.5px; font-weight:700; margin-bottom:8px; }
-.per-t span { font-weight:400; color:#888; }
+.per-t span { font-weight:400; color:#6b6b6b; }
 .per-camps { display:flex; gap:14px; align-items:center; flex-wrap:wrap; font-size:13px; color:#555; }
 .per-camps label { display:flex; align-items:center; gap:6px; }
 .per-camps input { padding:7px 9px; border:1px solid #ddd; border-radius:8px; font-size:13px; background:#fff; }
@@ -3052,14 +3351,14 @@ const css = `
 .modal { background:#fff; border-radius:14px; padding:20px 22px; width:440px; max-width:100%; max-height:90vh; overflow:auto; }
 .modal-h { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
 .modal-h h3 { margin:0; font-size:17px; }
-.modal-sub { font-size:12px; color:#999; margin:0 0 14px; }
+.modal-sub { font-size:12px; color:#6b6b6b; margin:0 0 14px; }
 .modal-note { font-size:12.5px; color:#666; background:#faf8f2; border-radius:8px; padding:9px 11px; margin:10px 0 0; }
 .modal-act { display:flex; justify-content:flex-end; gap:10px; margin-top:16px; }
 .camp { display:block; margin-bottom:11px; }
 .camp2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.camp > span { display:block; font-size:12px; color:#777; margin-bottom:4px; font-weight:600; }
+.camp > span { display:block; font-size:12px; color:#6b6b6b; margin-bottom:4px; font-weight:600; }
 .camp input, .camp select, .camp textarea { width:100%; padding:9px 10px; border:1px solid #ddd; border-radius:8px; font-size:13px; font-family:inherit; }
-.camp input:disabled, .camp textarea:disabled { background:#f6f6f6; color:#999; }
+.camp input:disabled, .camp textarea:disabled { background:#f6f6f6; color:#6b6b6b; }
 .check { display:flex; align-items:center; gap:8px; font-size:13px; color:#555; margin:4px 0 11px; }
 .btn { border:0; border-radius:9px; padding:10px 16px; font-size:13.5px; font-weight:600; cursor:pointer; }
 .btn.sm { padding:7px 12px; font-size:12.5px; }
@@ -3071,27 +3370,27 @@ const css = `
 .login-brand { background:#fafafa; border-right:1px solid #eee; padding:42px 40px; display:flex; flex-direction:column; justify-content:center; gap:26px; position:relative; }
 .login-brand:before { content:""; position:absolute; left:0; top:0; bottom:0; width:6px; background:linear-gradient(180deg, ${BRAND.vermell} 0%, ${BRAND.groc} 50%, ${BRAND.blau} 100%); }
 .login-claim h2 { margin:0 0 6px; font-size:20px; letter-spacing:-.4px; }
-.login-claim p { margin:0; color:#777; font-size:14px; line-height:1.5; }
-.login-peu { font-size:12px; color:#aaa; }
+.login-claim p { margin:0; color:#6b6b6b; font-size:14px; line-height:1.5; }
+.login-peu { font-size:12px; color:#6b6b6b; }
 .login-form { display:flex; flex-direction:column; align-items:center; justify-content:center; padding:40px 24px; gap:24px; }
 .login-box { width:100%; max-width:390px; }
 .login-box h1 { margin:0 0 8px; font-size:26px; letter-spacing:-.6px; }
-.login-sub { margin:0 0 26px; color:#777; font-size:13.5px; line-height:1.55; }
+.login-sub { margin:0 0 26px; color:#6b6b6b; font-size:13.5px; line-height:1.55; }
 .btn-google { width:100%; display:flex; align-items:center; justify-content:center; gap:11px; padding:13px 16px; border:1px solid #dcdcdc; background:#fff; border-radius:11px; font-size:14.5px; font-weight:600; cursor:pointer; transition:box-shadow .15s, border-color .15s; }
 .btn-google:hover:not(:disabled) { border-color:#bdbdbd; box-shadow:0 2px 10px rgba(0,0,0,.07); }
 .btn-google:disabled { opacity:.6; cursor:progress; }
-.login-dom { margin-top:12px; font-size:12px; color:#888; text-align:center; line-height:1.5; }
-.login-sep { display:flex; align-items:center; gap:12px; margin:24px 0 18px; color:#bbb; font-size:12px; }
+.login-dom { margin-top:12px; font-size:12px; color:#6b6b6b; text-align:center; line-height:1.5; }
+.login-sep { display:flex; align-items:center; gap:12px; margin:24px 0 18px; color:#6b6b6b; font-size:12px; }
 .login-sep:before, .login-sep:after { content:""; flex:1; height:1px; background:#ececec; }
 .login-link { width:100%; border:0; background:none; color:${BRAND.blau}; font-size:13.5px; font-weight:600; cursor:pointer; padding:6px; }
 .login-link:hover { text-decoration:underline; }
 .login-alt { border:1px solid #eee; border-radius:12px; padding:16px; }
 .login-err { color:${BRAND.vermell}; font-size:12.5px; margin:-4px 0 10px; }
-.login-ajuda { margin-top:26px; font-size:12px; color:#999; text-align:center; line-height:1.6; }
-.login-foot { font-size:11.5px; color:#bbb; text-align:center; }
-.bootload { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; color:#999; font-size:13px; }
-.pill { font-size:11px; font-weight:700; padding:3px 9px; border-radius:20px; background:#f2f2f2; color:#777; white-space:nowrap; }
-.pill.demo { background:${BRAND.groc}22; color:#96731a; }
+.login-ajuda { margin-top:26px; font-size:12px; color:#6b6b6b; text-align:center; line-height:1.6; }
+.login-foot { font-size:11.5px; color:#6b6b6b; text-align:center; }
+.bootload { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; color:#6b6b6b; font-size:13px; }
+.pill { font-size:11px; font-weight:700; padding:3px 9px; border-radius:20px; background:#f2f2f2; color:#6b6b6b; white-space:nowrap; }
+.pill.demo { background:${BRAND.groc}22; color:#6b6b6b; }
 .pill.err { background:#fdecec; color:${BRAND.vermell}; cursor:help; }
 .rolpill { font-size:12px; font-weight:700; padding:6px 11px; border-radius:8px; background:#f2f2f2; color:#555; }
 .sortir { border:1px solid #e2e2e2; background:#fff; color:#666; border-radius:8px; padding:7px 11px; font-size:12.5px; cursor:pointer; }
@@ -3105,13 +3404,13 @@ const css = `
 .wlabel { font-weight:700; font-size:14px; min-width:160px; text-align:center; }
 .wtoday { margin-left:6px; border:0; background:#f2f2f2; color:#444; border-radius:8px; padding:8px 12px; font-size:12.5px; cursor:pointer; font-weight:600; }
 .week th .thn { font-weight:700; }
-.week th .thd { font-size:10px; color:#aaa; font-weight:400; }
+.week th .thd { font-size:10px; color:#6b6b6b; font-weight:400; }
 .week th .thf { font-size:9.5px; color:${BRAND.vermell}; font-weight:700; margin-top:1px; }
 .week th.festiu-h { background:#fdeeee; }
 .week th.festiu-h.vac { background:#eef2fb; } .week th.festiu-h.vac .thf { color:#5b76c4; }
-.week th.festiu-h.fora { background:#f4f4f4; } .week th.festiu-h.fora .thf { color:#999; }
+.week th.festiu-h.fora { background:#f4f4f4; } .week th.festiu-h.fora .thf { color:#6b6b6b; }
 .week th.festiu-h.lliure .thf { color:#c9932a; }
-.week th.cap-setmana { background:#f3f4f6; color:#8b8b8b; }
+.week th.cap-setmana { background:#f3f4f6; color:#6b6b6b; }
 .week th.cap-setmana.festiu-h { background:#eef2fb; }
 .week td.cap-setmana { background:#fcfcfd; }
 .week tr.pati td.cap-setmana, .week tr.migdia td.cap-setmana { background:#f7f7f8; }
@@ -3119,4 +3418,34 @@ const css = `
 .week td.festiu.vac { background:#eef2fb; }
 .week td.festiu.fora { background:#f5f5f5; }
 @media (max-width:820px){ .espais-layout{flex-direction:column;} .espais-side{width:100%; position:static; max-height:210px; display:flex; flex-wrap:wrap;} .espai-row{width:auto; border:1px solid #eee; border-radius:20px; margin:3px;} .espai-row.on{box-shadow:none; border-color:${BRAND.blau};} .two-col{grid-template-columns:1fr;} .dualcal{grid-template-columns:1fr;} .scan input{width:150px;} .scancols{grid-template-columns:1fr;} .cartcols{grid-template-columns:1fr;} .cart{position:static; max-height:none; overflow:visible;} .scancols > div:last-child{position:static; max-height:none; overflow:visible;} }
+
+.sr { position:absolute; left:0; top:0; width:1px; height:1px; margin:-1px; padding:0; border:0; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+.tblwrap { position:relative; }
+.form-err { background:#fdecec; color:#9b0010; border-radius:8px; padding:9px 11px; font-size:13px; margin:10px 0 0; }
+.banner-err { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; background:#fdecec; color:#7a0010; border-bottom:1px solid #f5c2c7; padding:10px 22px; font-size:13px; }
+.nota.err { color:#9b0010; }
+.nomfix { display:block; padding:6px 8px; font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; border:1px solid transparent; }
+.modal:focus { outline:none; }
+.qbtn, .x { min-width:28px; min-height:28px; }
+@media (max-width:820px){ .espais-layout{ align-items:stretch; } .espais-detail{ width:100%; } }
+@media (max-width:640px){
+  .top { position:static; flex-wrap:wrap; gap:8px; padding:10px 14px; }
+  .brand-s { display:none; }
+  .whoami { flex-wrap:wrap; gap:6px; width:100%; justify-content:flex-end; min-width:0; }
+  .whoami select { max-width:100%; flex:1 1 180px; min-width:0; }
+  .who-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tabs { top:0; padding:0 8px; }
+  .main { padding:14px 12px; }
+  .overlay { padding:10px; align-items:flex-start; }
+  .modal { width:100%; padding:16px 14px; max-height:calc(100vh - 20px); }
+  .camp2 { grid-template-columns:1fr; gap:0; }
+  .modal-act { flex-wrap:wrap; }
+  .modal-act .btn { flex:1 1 auto; }
+  .erow, .prow { flex-wrap:wrap; }
+  .erow .cell.eq { flex:1 1 100%; order:5; }
+  .addrow { flex-wrap:wrap; }
+  .addrow input, .addrow select { flex:1 1 140px; min-width:0; }
+  .hero { padding:14px 16px; }
+  .banner-err { padding:10px 14px; }
+}
 `;
